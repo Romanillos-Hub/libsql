@@ -45,6 +45,8 @@ pub struct Shared {
     limiter: Option<Limiter>,
     /// Send a request again, once, when that cannot run a statement twice.
     retry: bool,
+    /// How long a request may take.
+    request_timeout: Option<Duration>,
     connects: AtomicU64,
     requests: AtomicU64,
     retries: AtomicU64,
@@ -82,8 +84,17 @@ impl Shared {
         }
     }
 
+    pub(crate) fn with_request_timeout(mut self, request_timeout: Option<Duration>) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
     pub(crate) fn retry(&self) -> bool {
         self.retry
+    }
+
+    pub(crate) fn request_timeout(&self) -> Option<Duration> {
+        self.request_timeout
     }
 
     pub(crate) fn count_connect(&self) {
@@ -158,7 +169,7 @@ impl Drop for Decrement<'_> {
 
 /// Room for one stream, given back when dropped.
 #[derive(Debug)]
-pub(crate) struct Slot {
+pub struct Slot {
     shared: Arc<Shared>,
     transaction: bool,
     _permit: Option<OwnedSemaphorePermit>,

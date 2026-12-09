@@ -437,7 +437,14 @@ fn server_restart_begin_execute_invalid_baton() {
         let err = conn.execute("select 1;", ()).await.unwrap_err();
         assert_snapshot!(err);
 
-        // The connection opens a new stream for the next statement.
+        // The transaction is lost: its statements fail until it is ended,
+        // instead of running one by one on a new stream.
+        let err = conn.execute("select 1;", ()).await.unwrap_err();
+        assert!(err.is_transaction_lost(), "{err}");
+        let err = conn.execute("rollback;", ()).await.unwrap_err();
+        assert!(err.is_transaction_lost(), "{err}");
+
+        // Then the connection opens a new stream for the next statement.
         conn.execute("select 1;", ()).await.unwrap();
 
         Ok(())
@@ -543,7 +550,14 @@ fn server_timeout() {
 
         assert_snapshot!(err);
 
-        // The connection opens a new stream for the next statement.
+        // The transaction is lost: its statements fail until it is ended,
+        // instead of running one by one on a new stream.
+        let err = conn.execute("select 1;", ()).await.unwrap_err();
+        assert!(err.is_transaction_lost(), "{err}");
+        let err = conn.execute("rollback;", ()).await.unwrap_err();
+        assert!(err.is_transaction_lost(), "{err}");
+
+        // Then the connection opens a new stream for the next statement.
         conn.execute("select 1;", ()).await.unwrap();
 
         let conn = db.connect().unwrap();

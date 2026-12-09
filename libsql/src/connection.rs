@@ -205,15 +205,15 @@ impl Connection {
     ///
     /// # Remote connections
     ///
-    /// Outside a transaction the query is one HTTP request, and all its rows
-    /// are in memory when this returns. The request opens a stream on the
-    /// server, runs the statement and closes the stream, so nothing is left
-    /// there to expire or to close, and it does not matter whether the rows
-    /// are read to the end. For a result too large to hold in memory use
+    /// The query is one HTTP request, and all its rows are in memory when
+    /// this returns, so it does not matter whether they are read to the
+    /// end. For a result too large to hold in memory use
     /// [`Connection::query_stream`].
     ///
-    /// Inside a transaction the rows are read from the server as they are
-    /// asked for, on the transaction's stream.
+    /// Outside a transaction the request opens a stream on the server, runs
+    /// the statement and closes the stream: nothing is left there to expire
+    /// or to close. Inside a transaction it goes on the transaction's
+    /// stream.
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows> {
         tracing::trace!("querying `{}`", sql);
         self.conn.query(sql, params.into_params()?).await
@@ -222,12 +222,29 @@ impl Connection {
     /// Execute a query whose rows are read from the server as they are asked
     /// for, instead of all at once: for results that may not fit in memory.
     ///
-    /// Only remote connections outside a transaction tell it from
-    /// [`Connection::query`]. There it costs a stream on the server for as
-    /// long as the rows are being read, and a second, small request to close
-    /// that stream, sent in the background when the last row was read or the
-    /// [`Rows`] are dropped. Read the rows to the end if you can: dropping
-    /// them earlier also closes the HTTP connection the response is on.
+    /// Only remote connections tell it from [`Connection::query`], and only
+    /// for a statement that reads.
+    ///
+    /// **Read the rows to the end.** The rows are the body of an HTTP
+    /// response that is still arriving. If the [`Rows`] are dropped before
+    /// the last row was read, the rest of the response is not read (it may
+    /// be large, which is why it is streamed), and the HTTP client can only
+    /// close the TCP connection it is on: the next request pays for a new
+    /// connection and, over `https`, a new TLS handshake. Nothing else is
+    /// lost, and a transaction goes on. If you only want the first rows,
+    /// use [`Connection::query`] with a `LIMIT`.
+    ///
+    /// Outside a transaction the rows also cost a stream on the server for
+    /// as long as they are being read, and a second, small request to close
+    /// that stream, sent in the background when the last row was read or
+    /// the [`Rows`] are dropped. Until then they hold one of the database's
+    /// `max_concurrent_requests`: do not wait for another statement while
+    /// holding them if every other slot may be taken the same way. That
+    /// statement would wait until `acquire_timeout` and fail. Inside a
+    /// transaction the rows are read on the transaction's stream.
+    ///
+    /// The database's `request_timeout` covers the request up to its first
+    /// rows, not the reading of the rest.
     ///
     /// # Example
     ///
@@ -300,7 +317,11 @@ impl Connection {
     ///
     /// On a remote connection this closes the connection's stream on the
     /// server, with one request, if a stream is open: what was not committed
-    /// on it is rolled back, and the next statement opens a new stream.
+    /// on it is rolled back, and the next statement opens a new stream. The
+    /// server's answer is waited for 5 seconds at most.
+    ///
+    /// It also ends a transaction that was begun with `BEGIN` as a statement
+    /// and then lost (see [`Error::is_transaction_lost`](crate::Error::is_transaction_lost)).
     pub async fn reset(&self) {
         self.conn.reset().await
     }

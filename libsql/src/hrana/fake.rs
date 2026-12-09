@@ -6,7 +6,7 @@ use crate::hrana::{HranaError, HttpBody, HttpSend, Result};
 use bytes::Bytes;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::future::{ready, Ready};
+use futures::future::{pending, ready, Either, Pending, Ready};
 use std::sync::{Arc, Mutex};
 
 pub(crate) type FakeStream = HttpBody<futures::stream::Empty<std::io::Result<Bytes>>>;
@@ -51,7 +51,8 @@ pub(crate) struct FakeSender {
 #[derive(Debug, Default)]
 struct Inner {
     requests: Vec<FakeRequest>,
-    responses: VecDeque<Result<String>>,
+    /// `None`: the request never gets an answer.
+    responses: VecDeque<Option<Result<String>>>,
 }
 
 impl FakeSender {
@@ -68,8 +69,33 @@ impl FakeSender {
         }
     }
 
+    /// Like [`FakeSender::sharing`], with requests given up after
+    /// `request_timeout`.
+    pub(crate) fn sharing_with_request_timeout(
+        max_concurrent_requests: Option<usize>,
+        request_timeout: std::time::Duration,
+    ) -> Self {
+        let shared = Shared::new(
+            max_concurrent_requests,
+            Some(std::time::Duration::from_millis(20)),
+            true,
+        );
+        FakeSender {
+            inner: Default::default(),
+            shared: Some(Arc::new(
+                shared.with_request_timeout(Some(request_timeout)),
+            )),
+        }
+    }
+
     pub(crate) fn stats(&self) -> RemoteStats {
         self.shared.as_ref().unwrap().stats()
+    }
+
+    /// Queues a request that never gets an answer.
+    pub(crate) fn hang(&self) -> &Self {
+        self.inner.lock().unwrap().responses.push_back(None);
+        self
     }
 
     /// Queues the body of a `200 OK` response.
@@ -83,7 +109,11 @@ impl FakeSender {
     }
 
     fn push(&self, response: Result<String>) -> &Self {
-        self.inner.lock().unwrap().responses.push_back(response);
+        self.inner
+            .lock()
+            .unwrap()
+            .responses
+            .push_back(Some(response));
         self
     }
 
@@ -102,7 +132,7 @@ impl FakeSender {
 
 impl HttpSend for FakeSender {
     type Stream = FakeStream;
-    type Result = Ready<Result<Self::Stream>>;
+    type Result = Either<Ready<Result<Self::Stream>>, Pending<Result<Self::Stream>>>;
 
     fn http_send(&self, url: Arc<str>, _auth: Arc<str>, body: String) -> Self::Result {
         self.record(&url, &body, false);
@@ -113,7 +143,12 @@ impl HttpSend for FakeSender {
             .responses
             .pop_front()
             .unwrap_or_else(|| panic!("no response queued for the request {body}"));
-        ready(response.map(|body| HttpBody::from(Bytes::from(body))))
+        match response {
+            Some(response) => {
+                Either::Left(ready(response.map(|body| HttpBody::from(Bytes::from(body)))))
+            }
+            None => Either::Right(pending()),
+        }
     }
 
     fn oneshot(self, url: Arc<str>, _auth: Arc<str>, body: String) {

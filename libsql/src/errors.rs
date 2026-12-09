@@ -72,9 +72,10 @@ impl Error {
     /// nothing used the stream for too long (about 10 seconds on
     /// libsql-server). Only remote connections return it.
     ///
-    /// A transaction that was open on the stream has been rolled back: run it
-    /// again from its start. A connection that got this error works again on
-    /// its next statement.
+    /// Statements outside a transaction keep no stream, so this is the error
+    /// of a transaction's statement: the transaction has been rolled back,
+    /// and its remaining statements fail too, see
+    /// [`Error::is_transaction_lost`]. Run it again from its start.
     pub fn is_stream_expired(&self) -> bool {
         #[cfg(feature = "hrana")]
         if let Some(crate::hrana::HranaError::StreamExpired(_)) = self.hrana() {
@@ -98,6 +99,20 @@ impl Error {
     /// The transaction this statement belongs to is gone: its stream expired
     /// or the server lost it, now or on an earlier statement. Nothing of the
     /// transaction was committed; run it again from its start.
+    ///
+    /// Every statement of the transaction fails with it from then on, so
+    /// that the rest of the transaction does not run statement by
+    /// statement, each one committed on its own:
+    ///
+    /// - a [`Transaction`](crate::Transaction) until it is dropped, `commit`
+    ///   and `rollback` included;
+    /// - a transaction begun with `BEGIN` as a statement until its `COMMIT`
+    ///   or `ROLLBACK`, which fails with it one last time, or until
+    ///   [`Connection::reset`](crate::Connection::reset). After that the
+    ///   connection runs statements again.
+    ///
+    /// A request that timed out also gives the transaction up, but is not
+    /// this error: see [`Error::is_request_timeout`].
     pub fn is_transaction_lost(&self) -> bool {
         #[cfg(feature = "hrana")]
         if let Some(crate::hrana::HranaError::StreamClosed(_)) = self.hrana() {
@@ -124,6 +139,20 @@ impl Error {
     pub fn is_acquire_timeout(&self) -> bool {
         #[cfg(feature = "hrana")]
         if let Some(crate::hrana::HranaError::AcquireTimeout(..)) = self.hrana() {
+            return true;
+        }
+        false
+    }
+
+    /// The server did not answer within `Builder::request_timeout`. Whether
+    /// it ran the statement is not known: a write outside a transaction may
+    /// or may not have happened, and a transaction is given up (see
+    /// [`Error::is_transaction_lost`], which is not true for this error:
+    /// a `COMMIT` that timed out may have committed). Only remote
+    /// connections return it.
+    pub fn is_request_timeout(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::RequestTimeout(_)) = self.hrana() {
             return true;
         }
         false

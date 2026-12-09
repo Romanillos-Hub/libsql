@@ -48,6 +48,22 @@ pub trait HttpSend: Clone {
     /// Schedule sending a HTTP post request without waiting for the completion.
     fn oneshot(self, url: Arc<str>, auth: Arc<str>, body: String);
 
+    /// Like [`HttpSend::oneshot`], for the request that closes a stream:
+    /// `slot` is the stream's place among the database's concurrent
+    /// requests, to give back when the server has answered.
+    fn oneshot_holding(
+        self,
+        url: Arc<str>,
+        auth: Arc<str>,
+        body: String,
+        slot: Option<shared::Slot>,
+    ) where
+        Self: Sized,
+    {
+        self.oneshot(url, auth, body);
+        drop(slot);
+    }
+
     /// The limit on requests in flight, the retry rule and the counters that
     /// every stream sending through this client shares. `None`: no limit, no
     /// retry and nothing counted.
@@ -90,7 +106,12 @@ where
     }
 }
 
+/// Not exhaustive: this fork has added variants (`StreamExpired`,
+/// `InvalidBaton`, `ServerBusy`, `AcquireTimeout`, `RequestTimeout`) and may
+/// add more. Prefer the `is_*` methods of [`crate::Error`] to matching on it
+/// or on its text.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum HranaError {
     #[error("unexpected response: `{0}`")]
     UnexpectedResponse(String),
@@ -126,11 +147,48 @@ pub enum HranaError {
     /// sent.
     #[error("no free slot among the {1} concurrent requests of the database after {0:?}")]
     AcquireTimeout(std::time::Duration, usize),
+    /// The server did not answer the request within the database's
+    /// `request_timeout`. Whether it ran the request is not known. The
+    /// stream the request was on is given up, and a transaction on it lost.
+    #[error("no answer from the server after {0:?}")]
+    RequestTimeout(std::time::Duration),
 }
 
+/// How the client tells what happened from an HTTP response whose status is
+/// not `200 OK`. The texts are libsql-server's: a server that words them
+/// differently gets [`HranaError::Api`], which is safe (see below) but
+/// loses the typed error.
+///
+/// | Status | Body | Error | What the client does |
+/// |---|---|---|---|
+/// | 429 | any | `ServerBusy` | Sends the request again, once, if it opens its stream: libsql-server answers 429 only when it cannot open the stream's database connection, before anything runs. |
+/// | 400 | JSON with `"code": "STREAM_EXPIRED"` | `StreamExpired` | Forgets the baton; a transaction on the stream is lost. |
+/// | 400 | one of [`INVALID_BATON_BODIES`], as plain text | `InvalidBaton` | The same. |
+/// | other | any | `Api` | Nothing: the baton is kept and nothing is sent again. |
+///
+/// The fallback is safe because it never sends anything twice. Its cost is
+/// upstream's behaviour: a connection whose stream the server lost keeps
+/// failing on that stream until `reset()` (a `Connection::transaction` is
+/// simply dropped).
+///
+/// The one row that assumes something about the server is the first: a
+/// server, or a proxy in front of it, that can answer 429 *after* it started
+/// running a request would see a write sent twice. Against such a server,
+/// build the database with `retry(false)`.
+const STREAM_EXPIRED_CODE: &str = "STREAM_EXPIRED";
+
+/// See [`STREAM_EXPIRED_CODE`]. libsql-server's `ProtocolError`s for a baton
+/// it cannot use (`libsql-server/src/hrana/http/stream.rs`).
+const INVALID_BATON_BODIES: [&str; 3] = [
+    "Received an invalid baton",
+    "Received a baton that has already been used",
+    "Stream for this baton was closed",
+];
+
 impl HranaError {
-    /// The error for an HTTP response whose status is not `200 OK`.
-    /// `status` is how the status is shown, e.g. `400 Bad Request`.
+    /// The error for an HTTP response whose status is not `200 OK`, by the
+    /// table at [`STREAM_EXPIRED_CODE`]. `status` is how the status is
+    /// shown, e.g. `400 Bad Request`.
     pub(crate) fn from_response(code: u16, status: impl std::fmt::Display, body: &str) -> Self {
         let text = format!("status={}, body={}", status, body);
         if code == 429 {
@@ -139,21 +197,12 @@ impl HranaError {
         if code != 400 {
             return HranaError::Api(text);
         }
-        // libsql-server answers `{"message": "...", "code": "STREAM_EXPIRED"}`
-        // for an expired stream, and the protocol error as plain text for a
-        // baton it cannot use.
         let stream_expired = serde_json::from_str::<proto::Error>(body)
-            .map(|e| e.code == "STREAM_EXPIRED")
+            .map(|e| e.code == STREAM_EXPIRED_CODE)
             .unwrap_or(false);
         if stream_expired {
             HranaError::StreamExpired(text)
-        } else if [
-            "Received an invalid baton",
-            "Received a baton that has already been used",
-            "Stream for this baton was closed",
-        ]
-        .contains(&body.trim())
-        {
+        } else if INVALID_BATON_BODIES.contains(&body.trim()) {
             HranaError::InvalidBaton(text)
         } else {
             HranaError::Api(text)
@@ -176,6 +225,7 @@ impl HranaError {
     /// - The server was too busy to open the stream: nothing ran.
     /// - The request or its response was lost on the way: its statements may
     ///   have run, so only if they are all `read_only`.
+    /// - Anything else, a request that timed out included: never.
     pub(crate) fn can_retry(&self, read_only: bool) -> bool {
         match self {
             HranaError::ServerBusy(_) => true,
@@ -204,10 +254,9 @@ where
     T: HttpSend,
 {
     stream: HranaStream<T>,
-    close_stream: bool,
-    /// The statement only reads: outside a transaction it can be sent again
-    /// if the request is lost on the way.
-    read_only: bool,
+    /// What the statement does to a transaction. Where it runs is decided
+    /// each time it runs: see [`Statement::close_stream`].
+    kind: StmtKind,
     inner: Stmt,
     cols: Vec<String>,
 }
@@ -236,17 +285,10 @@ where
             )),
             Some(Err(e)) => Err(e),
             Some(Ok(stmt)) => {
-                // if we're already in transaction scope (non-autocommit) or we're starting
-                // a transaction, we DON'T want to close the stream
-                let in_tx_scope = !stream.is_autocommit()
-                    || matches!(stmt.kind, StmtKind::TxnBegin | StmtKind::TxnBeginReadOnly);
-                // if we're at COMMIT/ROLLBACK statement, we DO want to close the stream
-                let close_stream = !in_tx_scope || matches!(stmt.kind, StmtKind::TxnEnd);
                 let inner = Stmt::new(stmt.stmt, want_rows);
                 Ok(Statement {
                     stream,
-                    close_stream,
-                    read_only: stmt.kind == StmtKind::Read,
+                    kind: stmt.kind,
                     inner,
                     cols,
                 })
@@ -254,28 +296,52 @@ where
         }
     }
 
-    pub async fn execute(&self, params: &Params) -> crate::Result<usize> {
+    /// Whether running the statement now also closes the stream: outside a
+    /// transaction, and when the statement ends one. Then, outside a
+    /// transaction, it runs on a stream of its own.
+    ///
+    /// The connection may have begun or ended a transaction since the
+    /// statement was prepared, so this is asked on every run. Decided at
+    /// `prepare`, a statement prepared before `BEGIN` closed the
+    /// transaction's stream when run inside it, which rolled the
+    /// transaction back.
+    fn close_stream(&self) -> crate::Result<bool> {
+        if self.kind == StmtKind::TxnEnd {
+            self.stream.end_lost_transaction()?;
+        }
+        Ok(self.stream.closes_stream(self.kind))
+    }
+
+    /// The statement only reads: outside a transaction it can be sent again
+    /// if the request is lost on the way.
+    fn read_only(&self) -> bool {
+        self.kind == StmtKind::Read
+    }
+
+    async fn result(&self, params: &Params) -> crate::Result<proto::StmtResult> {
         let mut stmt = self.inner.clone();
         bind_params(params.clone(), &mut stmt);
-
+        let close_stream = self.close_stream()?;
         let result = self
             .stream
-            .execute_with(stmt, self.close_stream, self.read_only)
+            .execute_with(stmt, close_stream, self.read_only())
             .await?;
+        Ok(result)
+    }
+
+    pub async fn execute(&self, params: &Params) -> crate::Result<usize> {
+        let result = self.result(params).await?;
         Ok(result.affected_row_count as usize)
     }
 
     pub async fn run(&self, params: &Params) -> crate::Result<()> {
-        let mut stmt = self.inner.clone();
-        bind_params(params.clone(), &mut stmt);
-
-        let _ = self
-            .stream
-            .execute_with(stmt, self.close_stream, self.read_only)
-            .await?;
+        self.result(params).await?;
         Ok(())
     }
 
+    /// The rows, read from the server as they are asked for. For the wasm
+    /// client, which has no TCP connection to lose to rows left unread.
+    #[cfg_attr(not(feature = "wasm"), allow(dead_code))]
     pub(crate) async fn query_raw(
         &self,
         params: &Params,
@@ -295,22 +361,16 @@ where
     T: HttpSend + Send + Sync + 'static,
     <T as HttpSend>::Stream: Send + Sync + 'static,
 {
-    /// Outside a transaction the statement runs on a stream of its own, in
-    /// one request, and the rows arrive whole in the response. Inside one
-    /// they are read from the transaction's stream as they are asked for.
+    /// The rows arrive whole in the response: outside a transaction from a
+    /// request on a stream of its own, inside one from a request on the
+    /// transaction's stream.
+    ///
+    /// Never a cursor: its response is only read as far as the rows are, and
+    /// a caller that stops before the last row leaves the rest unread, which
+    /// costs the TCP connection the response is on.
     pub async fn query(&self, params: &Params) -> crate::Result<super::Rows> {
-        if self.close_stream {
-            let mut stmt = self.inner.clone();
-            bind_params(params.clone(), &mut stmt);
-            let result = self
-                .stream
-                .execute_with(stmt, true, self.read_only)
-                .await?;
-            Ok(super::Rows::new(BufferedRows::new(result)))
-        } else {
-            let rows = self.query_raw(params).await?;
-            Ok(super::Rows::new(rows))
-        }
+        let result = self.result(params).await?;
+        Ok(super::Rows::new(BufferedRows::new(result)))
     }
 }
 
@@ -348,6 +408,13 @@ where
         let mut rows = Self::from_cursor(cursor, stream.clone()).await?;
         rows.own_stream = Some(own_stream);
         Ok(rows)
+    }
+
+    /// Runs `stmt` on `stream`, the stream of a transaction, and reads its
+    /// rows from the server as they are asked for.
+    pub(crate) async fn open_in_transaction(stream: &HranaStream<T>, stmt: Stmt) -> Result<Self> {
+        let cursor = stream.cursor(Batch::single(stmt)).await?;
+        Self::from_cursor(cursor, stream.clone()).await
     }
 }
 
@@ -677,12 +744,16 @@ impl ColumnsInner for StmtResultRows {
 
 #[cfg(test)]
 mod test {
-    use super::fake::{batch, close, cursor, describe, pipeline, FakeSender};
+    use super::fake::{
+        autocommit, batch, close, cursor, describe, execute, pipeline, FakeSender,
+    };
+    use super::transaction::HttpTransaction;
+    use crate::TransactionBehavior;
     use super::stream::HranaStream;
     use super::{HranaError, HranaRows, Statement};
     use crate::params::Params;
     use crate::{Value, ValueType};
-    use libsql_hrana::proto::Stmt;
+    use libsql_hrana::proto::{Batch, Stmt};
 
     fn stream(sender: &FakeSender) -> HranaStream<FakeSender> {
         HranaStream::open(
@@ -691,6 +762,92 @@ mod test {
             "http://db/v3/cursor".into(),
             "".into(),
         )
+    }
+
+    /// A cursor's response is read only as far as the rows are, so a caller
+    /// that stops early would leave the TCP connection unusable.
+    #[tokio::test]
+    async fn a_prepared_query_inside_a_transaction_uses_no_cursor() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [describe()]))
+            .respond(pipeline(Some("b3"), [batch(), autocommit(false)]));
+        let stream = stream(&sender);
+        stream
+            .batch_inner(Batch::single(Stmt::new("BEGIN", false)), false)
+            .await
+            .unwrap();
+        let stmt = Statement::new(stream, "SELECT 1 AS x".to_string(), true)
+            .await
+            .unwrap();
+
+        let mut rows = stmt.query(&Params::None).await.unwrap();
+
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get_value(0).unwrap(), Value::Integer(1));
+        let requests = sender.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].baton(), Some("b2"));
+        assert_eq!(requests[2].kinds(), ["batch", "get_autocommit"]);
+        assert!(requests.iter().all(|request| !request.is_cursor()));
+    }
+
+    /// Decided at `prepare`, the statement closed the transaction's stream,
+    /// which rolled the transaction back.
+    #[tokio::test]
+    async fn a_statement_prepared_before_a_transaction_runs_inside_it() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(None, [describe(), close()]))
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b3"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b4"), [batch(), autocommit(false)]));
+        let stream = stream(&sender);
+        let stmt = Statement::new(stream.clone(), "SELECT 1 AS x".to_string(), true)
+            .await
+            .unwrap();
+        stream
+            .batch_inner(Batch::single(Stmt::new("BEGIN", false)), false)
+            .await
+            .unwrap();
+
+        stmt.query(&Params::None).await.unwrap();
+        stmt.execute(&Params::None).await.unwrap();
+        stmt.run(&Params::None).await.unwrap();
+
+        let requests = sender.requests();
+        for (request, baton) in requests[2..].iter().zip(["b1", "b2", "b3"]) {
+            assert_eq!(request.baton(), Some(baton));
+            assert_eq!(request.kinds(), ["batch", "get_autocommit"]);
+        }
+        assert!(!stream.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn a_statement_prepared_inside_a_transaction_runs_outside_it_afterwards() {
+        let sender = FakeSender::sharing(Some(2), true);
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [describe()]))
+            .respond(pipeline(None, [execute(), autocommit(true), close()]))
+            .respond(pipeline(None, [batch(), close()]));
+        let mut tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+        let stmt = Statement::new(tx.stream().clone(), "SELECT 1 AS x".to_string(), true)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        stmt.query(&Params::None).await.unwrap();
+
+        let requests = sender.requests();
+        assert_eq!(requests[3].baton(), None);
+        assert_eq!(requests[3].kinds(), ["batch", "close"]);
+        let stats = sender.stats();
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
     }
 
     #[tokio::test]

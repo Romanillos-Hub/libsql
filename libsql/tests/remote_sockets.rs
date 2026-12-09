@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use libsql::{Builder, Connection, Database};
+use libsql::{Builder, Connection, Database, TransactionBehavior};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -207,6 +207,89 @@ async fn remote_connections_reuse_sockets_and_leave_no_streams() {
     }
     assert_eq!(read, 21);
     settle().await;
+    server.assert_open_streams(server.open_streams().await, 0);
+    assert_eq!(proxy.connects(), 1, "rows read to the end");
+
+    // --- Rows left unread cost the TCP connection only with `query_stream`.
+    for _ in 0..5 {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        // One row of many, and no row at all.
+        let mut rows = tx
+            .query(
+                &format!("select x from {table} where x >= ?1 order by x"),
+                [0],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            0
+        );
+        drop(rows);
+        tx.query(&format!("select x from {table}"), ())
+            .await
+            .unwrap();
+        let mut stmt = tx
+            .prepare(&format!("select x from {table} where x >= ?1 order by x"))
+            .await
+            .unwrap();
+        assert_eq!(stmt.query_row([1]).await.unwrap().get::<i64>(0).unwrap(), 1);
+        assert!(tx.query("select nope", ()).await.is_err());
+        tx.execute(&format!("update {table} set x = x where x = 1"), ())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut rows = conn
+            .query(&format!("select x from {table} order by x"), ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap();
+        drop(rows);
+    }
+    assert_eq!(proxy.connects(), 1, "rows left unread");
+    server.assert_open_streams(server.open_streams().await, 0);
+
+    // Streamed rows read to the end, with the next request sent at once.
+    // The HTTP client takes the connection back in a task of its own when
+    // the response ends, and now and then the next request gets there
+    // first and opens a second connection. Both are kept and used again.
+    for _ in 0..5 {
+        let tx = conn.transaction().await.unwrap();
+        let mut rows = tx
+            .query_stream(&format!("select x from {table}"), ())
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().is_some() {}
+        tx.commit().await.unwrap();
+        let mut rows = conn
+            .query_stream(&format!("select x from {table}"), ())
+            .await
+            .unwrap();
+        while rows.next().await.unwrap().is_some() {}
+    }
+    settle().await;
+    assert!(proxy.connects() <= 2, "{}", proxy.connects());
+    server.assert_open_streams(server.open_streams().await, 0);
+
+    // Streamed rows that are dropped early: the rest of the response cannot
+    // be skipped, so the HTTP client closes its connection.
+    // Three times: there may be two connections to lose.
+    let connects = proxy.connects();
+    for _ in 0..3 {
+        let mut rows = conn
+            .query_stream(&format!("select x from {table} order by x"), ())
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap();
+        drop(rows);
+        settle().await;
+        assert_eq!(count(&conn, table).await.unwrap(), 21);
+    }
+    assert!(proxy.connects() > connects, "streamed rows dropped early");
     server.assert_open_streams(server.open_streams().await, 0);
 
     // --- Idle for longer than the server keeps a stream.

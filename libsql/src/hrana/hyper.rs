@@ -2,7 +2,7 @@ use crate::connection::{BatchRows, Conn};
 use crate::hrana::connection::HttpConnection;
 use crate::hrana::shared::Shared;
 use crate::hrana::proto::{Batch, Stmt};
-use crate::hrana::stream::HranaStream;
+use crate::hrana::stream::{HranaStream, CLOSE_TIMEOUT};
 use crate::hrana::transaction::{HttpTransaction, TxScopeCounter};
 use crate::hrana::{bind_params, unwrap_err, HranaError, HttpSend, Result};
 use crate::params::Params;
@@ -12,7 +12,7 @@ use crate::util::ConnectorService;
 use crate::{Error, Rows, Statement};
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use futures::{Stream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt};
 use http::header::AUTHORIZATION;
 use http::{HeaderValue, StatusCode};
 use hyper::body::HttpBody;
@@ -37,12 +37,15 @@ pub(crate) struct HttpClientOptions {
     /// `None`: wait for ever.
     pub(crate) acquire_timeout: Option<Duration>,
     pub(crate) retry: bool,
+    /// `None`: wait for ever.
+    pub(crate) request_timeout: Option<Duration>,
 }
 
 impl HttpClientOptions {
     pub(crate) const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
     pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 16;
     pub(crate) const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+    pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// What a remote `Database` uses unless its builder says otherwise.
     pub(crate) fn remote() -> Self {
@@ -52,6 +55,7 @@ impl HttpClientOptions {
             max_concurrent_requests: Some(Self::DEFAULT_MAX_CONCURRENT_REQUESTS),
             acquire_timeout: Some(Self::DEFAULT_ACQUIRE_TIMEOUT),
             retry: true,
+            request_timeout: Some(Self::DEFAULT_REQUEST_TIMEOUT),
         }
     }
 }
@@ -113,11 +117,12 @@ impl HttpSender {
         if let Some(max_idle) = max_idle {
             builder.pool_max_idle_per_host(max_idle);
         }
-        let shared = Arc::new(Shared::new(
+        let shared = Shared::new(
             options.max_concurrent_requests,
             options.acquire_timeout,
             options.retry,
-        ));
+        );
+        let shared = Arc::new(shared.with_request_timeout(options.request_timeout));
         let connector = {
             use tower::ServiceExt;
 
@@ -205,11 +210,37 @@ impl HttpSend for HttpSender {
     }
 
     fn oneshot(self, url: Arc<str>, auth: Arc<str>, body: String) {
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(self.send(url, auth, body));
-        } else {
+        self.oneshot_holding(url, auth, body, None)
+    }
+
+    fn oneshot_holding(
+        self,
+        url: Arc<str>,
+        auth: Arc<str>,
+        body: String,
+        slot: Option<super::shared::Slot>,
+    ) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
             tracing::warn!("tried to send request to `{url}` while no runtime was available");
-        }
+            return;
+        };
+        let bounded = self.shared.request_timeout().is_some();
+        rt.spawn(async move {
+            // Until the server has answered, or will not be waited for.
+            let _slot = slot;
+            let request = async {
+                // The response is read to its end, so that the TCP
+                // connection is used again.
+                if let Ok(mut body) = self.send(url, auth, body).await {
+                    while body.next().await.is_some() {}
+                }
+            };
+            if bounded {
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, request).await;
+            } else {
+                request.await;
+            }
+        });
     }
 
     fn shared(&self) -> Option<Arc<Shared>> {
@@ -413,59 +444,47 @@ impl Tx for HttpTransaction<HttpSender> {
     }
 }
 
-impl<T: HttpSend> HranaStream<T> {
-    /// The first statement of `sql` with `params` bound, and whether it only
-    /// reads, if it runs outside a transaction: this stream is in autocommit
-    /// and the statement does not begin one. Otherwise the statement belongs
-    /// on this stream, and the params are given back.
-    fn outside_transaction(
-        &self,
-        sql: &str,
-        params: Params,
-    ) -> crate::Result<std::result::Result<(Stmt, bool), Params>> {
+/// The first statement of some SQL, with its params bound: SQLite's
+/// `execute` and `query` run only that one.
+struct First {
+    stmt: Stmt,
+    /// It only reads.
+    read_only: bool,
+    /// Its request also closes the stream: see
+    /// [`HranaStream::closes_stream`].
+    close: bool,
+}
 
+impl<T: HttpSend> HranaStream<T> {
+    fn first_statement(&self, sql: &str, params: Params, want_rows: bool) -> crate::Result<First> {
         let Some(parsed) = crate::parser::Statement::parse(sql).next() else {
             return Err(crate::Error::Misuse(
                 "no SQL statement provided".to_string(),
             ));
         };
         let parsed = parsed?;
-        let begins = matches!(
-            parsed.kind,
-            StmtKind::TxnBegin | StmtKind::TxnBeginReadOnly
-        );
-        if !self.is_autocommit() || begins {
-            return Ok(Err(params));
+        if parsed.kind == StmtKind::TxnEnd {
+            self.end_lost_transaction()?;
         }
-        let mut stmt = Stmt::new(parsed.stmt, true);
+        let mut stmt = Stmt::new(parsed.stmt, want_rows);
         bind_params(params, &mut stmt);
-        Ok(Ok((stmt, parsed.kind == StmtKind::Read)))
+        Ok(First {
+            stmt,
+            read_only: parsed.kind == StmtKind::Read,
+            close: self.closes_stream(parsed.kind),
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl Conn for HranaStream<HttpSender> {
     async fn execute(&self, sql: &str, params: Params) -> crate::Result<u64> {
-        // SQLite: execute() will only execute a single SQL statement
-        let mut parsed = crate::parser::Statement::parse(sql);
-        let mut c = TxScopeCounter::default();
-        if let Some(s) = parsed.next() {
-            let s = s?;
-            c.count(s.kind);
-            let in_tx_scope = !self.is_autocommit() || c.begin_tx();
-            let close = !in_tx_scope || c.end_tx();
-            let mut stmt = Stmt::new(s.stmt, false);
-            bind_params(params, &mut stmt);
-            let result = self
-                .execute_with(stmt, close, s.kind == StmtKind::Read)
-                .await
-                .map_err(|e| crate::Error::Hrana(e.into()))?;
-            Ok(result.affected_row_count)
-        } else {
-            Err(crate::Error::Misuse(
-                "no SQL statement provided".to_string(),
-            ))
-        }
+        let first = self.first_statement(sql, params, false)?;
+        let result = self
+            .execute_with(first.stmt, first.close, first.read_only)
+            .await
+            .map_err(|e| crate::Error::Hrana(e.into()))?;
+        Ok(result.affected_row_count)
     }
 
     async fn execute_batch(&self, sql: &str) -> crate::Result<BatchRows> {
@@ -478,6 +497,9 @@ impl Conn for HranaStream<HttpSender> {
             c.count(s.kind);
             read_only &= s.kind == StmtKind::Read;
             stmts.push(Stmt::new(s.stmt, false));
+        }
+        if c.end_tx() {
+            self.end_lost_transaction()?;
         }
         let in_tx_scope = !self.is_autocommit() || c.begin_tx();
         let close = !in_tx_scope || c.end_tx();
@@ -538,35 +560,43 @@ impl Conn for HranaStream<HttpSender> {
         })
     }
 
+    /// One request, with no `describe` first (the columns come with the
+    /// rows) and no cursor: the response is read whole, so it does not
+    /// matter how many of the rows the caller reads. Outside a transaction
+    /// the request is on a stream of its own, inside one on this stream.
     async fn query(&self, sql: &str, params: Params) -> crate::Result<Rows> {
-        match self.outside_transaction(sql, params)? {
-            // One request on a stream of its own, with no `describe` first:
-            // the columns come with the rows.
-            Ok((stmt, read_only)) => {
-                let result = self
-                    .execute_with(stmt, true, read_only)
-                    .await
-                    .map_err(|e| crate::Error::Hrana(e.into()))?;
-                Ok(Rows::new(BufferedRows::new(result)))
-            }
-            Err(params) => {
-                let stmt = Conn::prepare(self, sql).await?;
-                stmt.query(params).await
-            }
-        }
+        let first = self.first_statement(sql, params, true)?;
+        let result = self
+            .execute_with(first.stmt, first.close, first.read_only)
+            .await
+            .map_err(|e| crate::Error::Hrana(e.into()))?;
+        Ok(Rows::new(BufferedRows::new(result)))
     }
 
+    /// The rows are read from a cursor: outside a transaction on a stream of
+    /// its own, inside one on this stream.
+    ///
+    /// Only for a statement that reads, when this stream is to stay as it
+    /// is. A cursor's response does not say whether the stream is left in a
+    /// transaction, and cannot close it: `BEGIN`, `COMMIT` and the statement
+    /// that finds a stream to close go the way of `query`, and so do
+    /// writes inside a transaction, whose rows are few.
     async fn query_stream(&self, sql: &str, params: Params) -> crate::Result<Rows> {
-        match self.outside_transaction(sql, params)? {
-            Ok((stmt, read_only)) => {
-                let rows = HranaRows::open_on_own_stream(self, stmt, read_only)
-                    .await
-                    .map_err(|e| crate::Error::Hrana(e.into()))?;
-                Ok(Rows::new(rows))
-            }
-            // The transaction's stream already gives the rows one by one.
-            Err(params) => Conn::query(self, sql, params).await,
-        }
+        let first = self.first_statement(sql, params, true)?;
+        let rows = if first.close && self.runs_one_shot(true) {
+            HranaRows::open_on_own_stream(self, first.stmt, first.read_only).await
+        } else if !first.close && first.read_only {
+            HranaRows::open_in_transaction(self, first.stmt).await
+        } else {
+            let result = self
+                .execute_with(first.stmt, first.close, first.read_only)
+                .await
+                .map_err(|e| crate::Error::Hrana(e.into()))?;
+            return Ok(Rows::new(BufferedRows::new(result)));
+        };
+        Ok(Rows::new(
+            rows.map_err(|e| crate::Error::Hrana(e.into()))?,
+        ))
     }
 
     async fn transaction(
@@ -623,20 +653,20 @@ mod test {
         )
     }
 
-    fn outside_transaction(stream: &HranaStream<FakeSender>, sql: &str) -> bool {
+    /// Whether the request of `sql` also closes the stream.
+    fn closes(stream: &HranaStream<FakeSender>, sql: &str) -> bool {
         stream
-            .outside_transaction(sql, Params::None)
+            .first_statement(sql, Params::None, true)
             .unwrap()
-            .is_ok()
+            .close
     }
 
     /// Whether `sql` may be sent again when its request got no response.
     fn read_only(stream: &HranaStream<FakeSender>, sql: &str) -> bool {
-        let (_, read_only) = stream
-            .outside_transaction(sql, Params::None)
+        stream
+            .first_statement(sql, Params::None, true)
             .unwrap()
-            .unwrap();
-        read_only
+            .read_only
     }
 
     #[test]
@@ -665,21 +695,22 @@ mod test {
         sender.respond(pipeline(Some("b1"), [batch(), autocommit(false)]));
         let stream = stream(&sender);
 
-        assert!(outside_transaction(&stream, "SELECT 1"));
-        assert!(outside_transaction(
-            &stream,
-            "INSERT INTO t VALUES (1) RETURNING x"
-        ));
-        assert!(!outside_transaction(&stream, "BEGIN"));
-        assert!(!outside_transaction(&stream, "BEGIN IMMEDIATE"));
-        assert!(stream.outside_transaction("", Params::None).is_err());
+        assert!(closes(&stream, "SELECT 1"));
+        assert!(closes(&stream, "INSERT INTO t VALUES (1) RETURNING x"));
+        // Nothing to end: the server says so, on a stream of its own.
+        assert!(closes(&stream, "COMMIT"));
+        assert!(!closes(&stream, "BEGIN"));
+        assert!(!closes(&stream, "BEGIN IMMEDIATE"));
+        assert!(stream.first_statement("", Params::None, true).is_err());
 
         // After `BEGIN` as a statement, everything belongs to its stream.
         stream
             .batch_inner(Batch::single(Stmt::new("BEGIN", false)), false)
             .await
             .unwrap();
-        assert!(!outside_transaction(&stream, "SELECT 1"));
-        assert!(!outside_transaction(&stream, "COMMIT"));
+        assert!(!closes(&stream, "SELECT 1"));
+        assert!(!closes(&stream, "INSERT INTO t VALUES (1)"));
+        assert!(closes(&stream, "COMMIT"));
+        assert!(closes(&stream, "ROLLBACK"));
     }
 }

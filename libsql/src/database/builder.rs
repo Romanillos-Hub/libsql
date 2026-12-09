@@ -835,9 +835,16 @@ cfg_remote! {
         /// committed, rolled back or dropped, and rows read with
         /// `Connection::query_stream` until the last one is read or they are
         /// dropped, because those keep a stream, and with it a database
-        /// connection, open on the server. So do not wait, inside a
-        /// transaction, for a statement outside it when every slot may be
-        /// held by transactions doing the same.
+        /// connection, open on the server.
+        ///
+        /// So a task that holds a transaction, or rows from `query_stream`,
+        /// and then needs a second slot (a statement on another connection,
+        /// a second transaction) can find every slot held by tasks doing the
+        /// same. None of them can go on: each waits until `acquire_timeout`
+        /// and fails. Run the statements of a transaction on the
+        /// transaction, and finish with streamed rows before the next
+        /// statement, or keep the limit above the number of tasks that can
+        /// do this at once.
         ///
         /// The limit keeps a burst from opening one TCP connection per
         /// request (HTTP/1 carries one request at a time per connection) and
@@ -861,6 +868,32 @@ cfg_remote! {
         /// Default: 10 seconds.
         pub fn acquire_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
             self.inner.http.acquire_timeout = Some(timeout);
+            self
+        }
+
+        /// How long the server may take to answer a request: from sending it
+        /// to the end of its response or, for
+        /// [`Connection::query_stream`](crate::Connection::query_stream), to
+        /// the first rows. After that the request fails with an error for
+        /// which `Error::is_request_timeout` is true.
+        ///
+        /// Without it a request whose TCP connection hangs would wait for
+        /// ever, holding one of the
+        /// [`max_concurrent_requests`](Self::max_concurrent_requests).
+        ///
+        /// A request that timed out is never sent again: the server may have
+        /// run it, or may still. Outside a transaction that means a write
+        /// may or may not have happened. Inside one, the transaction is
+        /// given up, unless the request was its `COMMIT`, which may have
+        /// arrived. The client tells the server to close the transaction's
+        /// stream; if the request is still on its way and arrives later,
+        /// the server cannot be told any more, and rolls the transaction
+        /// back when the stream expires (after 10 seconds on libsql-server),
+        /// holding its locks until then.
+        ///
+        /// Default: 30 seconds.
+        pub fn request_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
+            self.inner.http.request_timeout = Some(timeout);
             self
         }
 

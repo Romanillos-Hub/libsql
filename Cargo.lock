@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "libsql-remote-pooled"
-version = "0.10.0-hub.1"
+version = "0.10.0-hub.2"
 dependencies = [
  "anyhow",
  "async-stream",

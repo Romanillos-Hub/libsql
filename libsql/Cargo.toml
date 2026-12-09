@@ -2,10 +2,10 @@
 # RomanillosHub's fork of the `libsql` crate: see README.md. The library is
 # still called `libsql`, so depending on it needs no change in the code:
 #
-#   libsql = { package = "libsql-remote-pooled", version = "0.10.0-hub.1" }
+#   libsql = { package = "libsql-remote-pooled", version = "0.10.0-hub.2" }
 name = "libsql-remote-pooled"
 # <the upstream version this is based on>-hub.<our revision>
-version = "0.10.0-hub.1"
+version = "0.10.0-hub.2"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

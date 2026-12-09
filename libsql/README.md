@@ -20,7 +20,7 @@ upstream.
 The library keeps its name, so only `Cargo.toml` changes:
 
 ```toml
-libsql = { package = "libsql-remote-pooled", version = "0.10.0-hub.1" }
+libsql = { package = "libsql-remote-pooled", version = "0.10.0-hub.2" }
 ```
 
 The version is the upstream version it is based on plus a revision:

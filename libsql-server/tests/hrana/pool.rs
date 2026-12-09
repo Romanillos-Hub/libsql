@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use hyper::Uri;
 use libsql::{Builder, Connection, Database};
-use libsql_server::config::UserApiConfig;
+use libsql_server::config::{DbConfig, UserApiConfig};
 use tempfile::tempdir;
 use tower::Service;
 
 use crate::common::net::{SimServer, TestServer, TurmoilConnector, TurmoilStream};
+use crate::common::snapshot_metrics;
 
 /// Counts the TCP connections the client opens.
 #[derive(Clone, Default)]
@@ -61,16 +62,52 @@ async fn open(connector: &CountingConnector) -> libsql::Result<Database> {
 /// A server that keeps its data in `path`, so the data is still there after
 /// `Sim::bounce`.
 async fn server_at(path: Arc<Path>) -> turmoil::Result {
+    start(path, 128).await
+}
+
+/// A server that opens at most `max_connections` database connections, and
+/// answers `429` to a request that waits a second for one. Every stream holds
+/// a connection, so a client that leaves streams open soon gets that answer.
+async fn server_with_connections(max_connections: usize) -> turmoil::Result {
+    let tmp = tempdir()?;
+    start(tmp.path().to_owned().into(), max_connections).await
+}
+
+async fn start(path: Arc<Path>, max_connections: usize) -> turmoil::Result {
     let server = TestServer {
         path,
         user_api_config: UserApiConfig {
             hrana_ws_acceptor: None,
             ..Default::default()
         },
+        db_config: DbConfig {
+            connection_creation_timeout: Some(Duration::from_secs(1)),
+            disable_intelligent_throttling: true,
+            ..Default::default()
+        },
+        max_concurrent_connections: max_connections,
         ..Default::default()
     };
     server.start_sim(8080).await?;
     Ok(())
+}
+
+/// Checks how many streams are open on the server, where that can be known.
+///
+/// The server's gauge is a static of the process, tied to the metrics
+/// recorder of the thread that used it first. With `cargo nextest` each test
+/// has its own process and the gauge is exact; with `cargo test` it mixes the
+/// servers of every test running, so it is not checked. That is why the tests
+/// that count streams also use `server_with_connections`: there a stream left
+/// open makes a later statement fail, whatever runs the tests.
+#[track_caller]
+fn assert_open_streams(expected: usize) {
+    if std::env::var_os("NEXTEST").is_some() {
+        let open = snapshot_metrics()
+            .get_gauge("libsql_server_stream_handles")
+            .unwrap_or(0.0);
+        assert_eq!(open as usize, expected, "streams open on the server");
+    }
 }
 
 /// libsql-server expires a stream that no request used for 10 seconds.
@@ -244,6 +281,58 @@ fn a_server_restart_loses_open_transactions_only() {
     }
     sim.bounce("primary");
     phase.store(RESTARTED, Ordering::SeqCst);
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn reset_closes_the_stream_on_the_server() {
+    const CONNECTIONS: usize = 4;
+
+    let mut sim = sim();
+    sim.host("primary", || server_with_connections(CONNECTIONS));
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        assert_open_streams(0);
+
+        // `BEGIN` as a statement keeps each connection's stream open.
+        let mut conns = Vec::new();
+        for _ in 0..CONNECTIONS {
+            let conn = db.connect()?;
+            conn.execute("begin", ()).await?;
+            conns.push(conn);
+        }
+        conns[0].execute("insert into t(x) values (1)", ()).await?;
+        assert_open_streams(CONNECTIONS);
+
+        // Before, `reset` only forgot the streams: they stayed open on the
+        // server, each with its database connection, until they expired.
+        for conn in &conns {
+            conn.reset().await;
+        }
+        assert_open_streams(0);
+
+        // The server has its connections back, or these would wait for one
+        // and fail.
+        for conn in &conns {
+            assert!(conn.is_autocommit());
+            conn.execute("begin", ()).await?;
+        }
+        for conn in &conns {
+            conn.execute("insert into t(x) values (2)", ()).await?;
+            conn.execute("commit", ()).await?;
+        }
+        assert_open_streams(0);
+        assert_eq!(
+            count(&conn).await?,
+            CONNECTIONS as i64,
+            "closing the first streams rolled their work back"
+        );
+
+        Ok(())
+    });
 
     sim.run().unwrap();
 }

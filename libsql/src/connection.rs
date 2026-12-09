@@ -247,6 +247,11 @@ impl Connection {
         self.conn.last_insert_rowid()
     }
 
+    /// Reset the connection.
+    ///
+    /// On a remote connection this closes the connection's stream on the
+    /// server, with one request, if a stream is open: what was not committed
+    /// on it is rolled back, and the next statement opens a new stream.
     pub async fn reset(&self) {
         self.conn.reset().await
     }

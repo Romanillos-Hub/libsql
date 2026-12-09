@@ -296,8 +296,10 @@ where
         self.inner.state.is_autocommit.load(Ordering::SeqCst)
     }
 
+    /// Closes the stream on the server, if it is open there, and forgets it.
+    /// The next request opens a new stream.
     pub async fn reset(&self) {
-        (*self.inner).stream.lock().await.reset();
+        self.inner.stream.lock().await.close().await;
     }
 }
 
@@ -460,6 +462,29 @@ where
         Ok((resp, is_autocommit))
     }
 
+    /// Tells the server to close the stream, which rolls back what is not
+    /// committed on it, and forgets the baton whatever the answer.
+    ///
+    /// Forgetting the baton alone left the stream open on the server until it
+    /// expired, about 10 seconds later, and each stream holds one of the
+    /// server's database connections: enough forgotten streams and the server
+    /// answers `429 Timed out while opening database connection`.
+    async fn close(&mut self) {
+        if self.baton.borrow().is_some() {
+            if let Err(e) = self.send(StreamRequest::Close(CloseStreamReq {})).await {
+                tracing::debug!("closing the client stream failed: {e}");
+            }
+        }
+        self.reset();
+        if self.state.transaction.load(Ordering::SeqCst) {
+            // The transaction went with the stream.
+            self.state.lost.store(true, Ordering::SeqCst);
+        } else {
+            self.state.is_autocommit.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Forgets the stream, without a word to the server.
     fn reset(&self) {
         if let Some(baton) = self.baton.borrow_mut().take() {
             tracing::trace!("closing client stream (baton: `{}`)", baton);
@@ -702,6 +727,70 @@ mod test {
 
             assert_eq!(sender.requests().len(), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn reset_closes_the_stream_on_the_server() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(None, [close()]))
+            .respond(pipeline(None, [batch(), autocommit(true), close()]));
+        let stream = stream(&sender);
+        stream.batch_inner(one("BEGIN"), false).await.unwrap();
+
+        stream.reset().await;
+
+        assert!(stream.is_autocommit());
+        stream.batch_inner(one("SELECT 1"), true).await.unwrap();
+        let requests = sender.requests();
+        assert_eq!(requests[1].baton(), Some("b1"));
+        assert_eq!(requests[1].kinds(), ["close"]);
+        assert!(!requests[1].background);
+        assert_eq!(requests[2].baton(), None);
+    }
+
+    #[tokio::test]
+    async fn reset_sends_nothing_for_a_stream_that_is_not_open() {
+        let sender = FakeSender::default();
+        let stream = stream(&sender);
+
+        stream.reset().await;
+
+        assert!(sender.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_forgets_the_stream_even_if_closing_it_fails() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .fail(HranaError::Http("connection reset".to_string()))
+            .respond(pipeline(None, [batch(), autocommit(true), close()]));
+        let stream = stream(&sender);
+        stream.batch_inner(one("BEGIN"), false).await.unwrap();
+
+        stream.reset().await;
+
+        stream.batch_inner(one("SELECT 1"), true).await.unwrap();
+        assert_eq!(sender.requests()[2].baton(), None);
+    }
+
+    #[tokio::test]
+    async fn reset_ends_a_transaction_for_good() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(None, [close()]));
+        let mut tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+
+        tx.stream().reset().await;
+
+        let err = tx.commit().await.unwrap_err();
+        assert!(matches!(err, HranaError::StreamClosed(_)), "{err}");
+        assert_eq!(sender.requests().len(), 2);
     }
 
     #[tokio::test]

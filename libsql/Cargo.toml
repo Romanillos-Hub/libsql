@@ -28,7 +28,11 @@ tokio-util = { version = "0.7", features = ["io-util", "codec"], optional = true
 parking_lot = { version = "0.12.1", optional = true }
 hyper = { version = "0.14", features = ["client", "http1", "http2", "stream", "runtime"], optional = true }
 hyper-rustls = { version = "0.25", features = ["webpki-roots", "http2"], optional = true }
-h2 = { version = "0.3", optional = true }
+# For `TCP_QUICKACK` on the connections of a remote database.
+socket2 = { version = "0.5", features = ["all"], optional = true }
+# 0.3.14: `Error::is_remote`, `is_go_away` and `is_reset`, which tell the
+# requests a server did not process.
+h2 = { version = "0.3.14", optional = true }
 base64 = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
@@ -64,6 +68,8 @@ tokio = { version = "1.29.1", features = ["full"] }
 tokio-test = "0.4"
 # For the in-memory servers of the HTTP/2 tests.
 hyper = { version = "0.14", features = ["server"] }
+# For the TLS server of the HTTP/2 negotiation test.
+rustls = "0.22"
 tracing-subscriber = "0.3"
 tempfile = { version = "3.7.0" }
 rand = "0.8.5"
@@ -150,6 +156,7 @@ remote = [
   "dep:tower",
   "dep:hyper",
   "dep:h2",
+  "dep:socket2",
   "dep:http",
   "dep:tokio",
   "dep:futures",

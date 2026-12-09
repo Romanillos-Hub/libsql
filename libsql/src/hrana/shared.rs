@@ -42,8 +42,9 @@ pub struct RemoteStats {
     /// connection (`Some(true)`), or over HTTP/1.1, where each request in
     /// flight needs a connection of its own (`Some(false)`). `None` before
     /// the first connection, when it is not known yet what the server
-    /// speaks, and with `Builder::http2(false)`, which leaves it to each
-    /// connection. See `Builder::http2`.
+    /// speaks, and without `Builder::http2(true)`: then it is left to each
+    /// connection, which is HTTP/1.1 with the connector of this crate. See
+    /// `Builder::http2`.
     pub http2: Option<bool>,
 }
 

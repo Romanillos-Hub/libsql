@@ -592,7 +592,9 @@ where
                     tracing::debug!("sending the request again after: {e}");
                     retried = true;
                     shared.count_retry();
-                    if matches!(e, HranaError::ServerBusy(_)) {
+                    // A server that has no room, or is going away, is given
+                    // a moment.
+                    if matches!(e, HranaError::ServerBusy(_) | HranaError::NotProcessed(_)) {
                         tokio::time::sleep(RETRY_BUSY_AFTER).await;
                     }
                 }

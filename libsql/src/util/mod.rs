@@ -19,3 +19,6 @@ cfg_replication_or_remote_or_hrana! {
         url
     }
 }
+
+#[cfg(all(feature = "tls", feature = "remote"))]
+pub(crate) mod quickack;

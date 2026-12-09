@@ -821,9 +821,10 @@ cfg_remote! {
         }
 
         /// How many idle connections to the server the HTTP client keeps.
-        /// `0` closes every connection after its request. Over HTTP/2 there
-        /// is one connection, kept until
-        /// [`pool_idle_timeout`](Self::pool_idle_timeout) whatever this is.
+        /// `0` closes every connection after its request, over HTTP/2 too:
+        /// every request then opens a connection of its own, and nothing
+        /// is shared. With any other value there is one HTTP/2 connection,
+        /// kept until [`pool_idle_timeout`](Self::pool_idle_timeout).
         ///
         /// Default: as many as
         /// [`max_concurrent_requests`](Self::max_concurrent_requests).
@@ -920,8 +921,9 @@ cfg_remote! {
         /// - an HTTP/2 server said that it did not process the request: it
         ///   reset the request's stream with `REFUSED_STREAM`, or it is
         ///   closing the connection with a `GOAWAY` that leaves the request
-        ///   out. Any statement, inside a transaction too. The retry goes on
-        ///   a new connection if the old one is closing.
+        ///   out. Any statement, inside a transaction too. The retry goes
+        ///   out 100 ms later, on a new connection if the old one is
+        ///   closing.
         ///
         /// Never sent again: a statement that writes and may have reached the
         /// server, and anything else inside a transaction.
@@ -940,25 +942,35 @@ cfg_remote! {
         /// up to [`max_concurrent_requests`](Self::max_concurrent_requests)
         /// of them, each with its TLS handshake.
         ///
-        /// The client offers HTTP/2 in the TLS handshake (ALPN) and uses
-        /// what the server picks: there is nothing to configure for a server
-        /// that only speaks HTTP/1.1, and nothing changes for it. Without
-        /// TLS (`http://`) there is no such negotiation and the client
-        /// speaks HTTP/1.1, unless
+        /// It is off by default because one request at a time can be slower
+        /// over HTTP/2: that depends on the server. Some write a response
+        /// in two steps and hold the second until the first is
+        /// acknowledged, which costs a round trip on some or all requests
+        /// that HTTP/1.1 does not pay. Turn it on for a server that does
+        /// not, or when requests mostly come in bursts, and measure.
+        ///
+        /// With `true` the client offers HTTP/2 in the TLS handshake (ALPN)
+        /// and uses what the server picks: nothing changes for a server
+        /// that only speaks HTTP/1.1. Without TLS (`http://`) there is no
+        /// such negotiation and the client speaks HTTP/1.1, unless
         /// [`http2_prior_knowledge`](Self::http2_prior_knowledge) is set.
         ///
         /// What the server picked is decided on the first connection and
         /// shown by `Database::stats().http2`. Should a later connection
-        /// pick differently, the request that opened it fails and the next
-        /// one decides again.
+        /// pick differently, the request that opened it is sent again once
+        /// the protocol has been decided anew (or fails, with
+        /// [`retry(false)`](Self::retry)).
+        ///
+        /// On Linux the connections of a database with HTTP/2 also ask the
+        /// kernel not to delay its acknowledgements (`TCP_QUICKACK`):
+        /// without that, the servers described above cost 40 ms more on
+        /// every request.
         ///
         /// With your own [`connector`](Self::connector), offering HTTP/2 is
         /// up to it: the client follows what the connection it returns says
         /// was negotiated (`Connected::negotiated_h2`).
         ///
-        /// `false`: HTTP/1.1, as upstream.
-        ///
-        /// Default: `true`.
+        /// Default: `false`: HTTP/1.1, as upstream.
         pub fn http2(mut self, http2: bool) -> Builder<Remote> {
             self.inner.http.http2 = http2;
             self
@@ -967,7 +979,9 @@ cfg_remote! {
         /// Speak HTTP/2 from the first byte, without negotiating it: for a
         /// server known to accept that, also over plain TCP (`http://`,
         /// "h2c with prior knowledge"). A server that does not will fail
-        /// every request. Goes before [`http2`](Self::http2).
+        /// every request. Goes before [`http2`](Self::http2). Over
+        /// `https://` HTTP/2 is offered in the TLS handshake as well, and
+        /// spoken whatever the server picks.
         ///
         /// Default: `false`.
         pub fn http2_prior_knowledge(mut self, prior_knowledge: bool) -> Builder<Remote> {
@@ -1028,7 +1042,9 @@ cfg_remote! {
             let connector = if let Some(connector) = connector {
                 connector
             } else {
-                let https = super::remote_connector(http.http2)?;
+                // Prior knowledge over `https://` has to be offered in the
+                // TLS handshake too: a server may refuse what was not.
+                let https = super::remote_connector(http.http2 || http.http2_prior_knowledge)?;
                 use tower::ServiceExt;
 
                 let svc = https
@@ -1103,9 +1119,11 @@ mod test {
     }
 
     #[test]
-    fn a_remote_database_negotiates_http2_by_default() {
+    fn a_remote_database_speaks_http1_unless_asked_for_http2() {
         let http = remote().inner.http;
+        assert_eq!(http.http2_mode(), Http2::Upstream);
 
+        let http = remote().http2(true).inner.http;
         assert_eq!(http.http2_mode(), Http2::Negotiate);
         assert_eq!(
             http.http2_keep_alive_interval,
@@ -1121,7 +1139,7 @@ mod test {
 
     #[test]
     fn the_http2_settings_reach_the_client() {
-        let http = remote().http2(false).inner.http;
+        let http = remote().http2(true).http2(false).inner.http;
         assert_eq!(http.http2_mode(), Http2::Upstream);
 
         // Prior knowledge goes before `http2`, in either order.
@@ -1154,5 +1172,145 @@ mod test {
     fn the_tls_connector_is_built_with_and_without_http2() {
         crate::database::remote_connector(true).unwrap();
         crate::database::remote_connector(false).unwrap();
+    }
+
+    /// The negotiation itself: a TLS server on the loopback interface, and
+    /// the connector of a remote database, told to trust the server's
+    /// certificate instead of the system's authorities.
+    #[cfg(feature = "tls")]
+    mod tls {
+        use crate::hrana::fake::{batch, close, pipeline};
+        use crate::{Builder, Database};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::convert::Infallible;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        /// Self-signed, for `localhost` and `127.0.0.1`, and its key.
+        const CERTIFICATE: &[u8] = include_bytes!("test_tls/localhost.cert.der");
+        const KEY: &[u8] = include_bytes!("test_tls/localhost.key.der");
+
+        /// Starts a server that offers HTTP/2 in the TLS handshake, or does
+        /// not, and answers every request after 20 ms. Returns its port and
+        /// the count of the connections it accepted.
+        fn server(offers_http2: bool) -> (u16, Arc<AtomicUsize>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let incoming = hyper::server::conn::AddrIncoming::from_listener(listener).unwrap();
+            let acceptor = hyper_rustls::TlsAcceptor::builder()
+                .with_single_cert(
+                    vec![CertificateDer::from(CERTIFICATE.to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(KEY.to_vec())),
+                )
+                .unwrap();
+            let acceptor = if offers_http2 {
+                acceptor.with_all_versions_alpn()
+            } else {
+                acceptor.with_http11_alpn()
+            }
+            .with_incoming(incoming);
+
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let service = hyper::service::make_service_fn(move |_| {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Ok::<_, Infallible>(hyper::service::service_fn(
+                        |request: hyper::Request<hyper::Body>| async {
+                            let _ = hyper::body::to_bytes(request.into_body()).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            let answer = pipeline(None, [batch(), close()]).to_string();
+                            Ok::<_, Infallible>(hyper::Response::new(hyper::Body::from(answer)))
+                        },
+                    ))
+                }
+            });
+            tokio::spawn(hyper::Server::builder(acceptor).serve(service));
+            (port, connections)
+        }
+
+        /// A remote database at the server, with the connector `build`
+        /// makes for `http2`, but for whom it trusts.
+        async fn database(port: u16, http2: bool) -> Arc<Database> {
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(CERTIFICATE.to_vec()))
+                .unwrap();
+            let config = rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            let tls = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config);
+            let connector = crate::database::remote_connector_over(tls, http2);
+
+            let db = Builder::new_remote(format!("https://127.0.0.1:{port}"), String::new())
+                .connector(connector)
+                .http2(http2)
+                .build()
+                .await
+                .unwrap();
+            Arc::new(db)
+        }
+
+        /// Runs `statements` statements at the same time, on a cold pool.
+        async fn burst(db: &Arc<Database>, statements: usize) {
+            let tasks: Vec<_> = (0..statements)
+                .map(|_| {
+                    let db = db.clone();
+                    tokio::spawn(async move {
+                        let conn = db.connect()?;
+                        conn.execute("INSERT INTO t VALUES (1)", ()).await
+                    })
+                })
+                .collect();
+            for task in tasks {
+                task.await.unwrap().unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn http2_is_negotiated_and_a_burst_shares_one_connection() {
+            let (port, connections) = server(true);
+            let db = database(port, true).await;
+
+            burst(&db, 16).await;
+
+            let stats = db.stats().unwrap();
+            assert_eq!((stats.http2, stats.connects), (Some(true), 1), "{stats:?}");
+            assert_eq!(connections.load(Ordering::SeqCst), 1);
+
+            // And the database lets go of the connection when it is dropped.
+            drop(db);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn http1_is_spoken_to_a_server_that_does_not_offer_http2() {
+            let (port, connections) = server(false);
+            let db = database(port, true).await;
+
+            burst(&db, 8).await;
+
+            let stats = db.stats().unwrap();
+            assert_eq!(stats.http2, Some(false), "{stats:?}");
+            // The first connection, and those of the requests that waited
+            // for it to tell what the server speaks.
+            let connections = connections.load(Ordering::SeqCst);
+            assert!((2..=8).contains(&connections), "{connections}");
+            assert_eq!(stats.connects, connections as u64);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn http2_is_not_offered_unless_asked_for() {
+            let (port, connections) = server(true);
+            let db = database(port, false).await;
+
+            burst(&db, 8).await;
+
+            let stats = db.stats().unwrap();
+            assert_eq!(stats.http2, None, "{stats:?}");
+            assert!(connections.load(Ordering::SeqCst) > 1);
+        }
     }
 }

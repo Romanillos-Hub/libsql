@@ -419,8 +419,9 @@ async fn remote_requests_share_one_connection_over_http2() {
         eprintln!("http2, prior knowledge: 1 TCP connection");
     }
 
-    // As an application builds it: HTTP/2 if the server negotiates it.
+    // As an application asks for it: HTTP/2 if the server negotiates it.
     let db = Builder::new_remote(url.clone(), token)
+        .http2(true)
         .build()
         .await
         .unwrap();

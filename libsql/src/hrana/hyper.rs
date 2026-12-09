@@ -91,7 +91,7 @@ impl HttpClientOptions {
             acquire_timeout: Some(Self::DEFAULT_ACQUIRE_TIMEOUT),
             retry: true,
             request_timeout: Some(Self::DEFAULT_REQUEST_TIMEOUT),
-            http2: true,
+            http2: false,
             http2_prior_knowledge: false,
             http2_keep_alive_interval: Some(Self::DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL),
             http2_keep_alive_timeout: Self::DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
@@ -127,6 +127,10 @@ struct Clients {
     current: Arc<std::sync::Mutex<Option<Chosen>>>,
     /// Held while the first connection is opened.
     choosing: tokio::sync::Mutex<()>,
+    /// How many clients were chosen: tells them apart.
+    chosen: std::sync::atomic::AtomicU64,
+    /// Whether the server has answered a request yet.
+    answered: std::sync::atomic::AtomicBool,
     shared: Arc<Shared>,
 }
 
@@ -134,6 +138,29 @@ struct Clients {
 struct Chosen {
     client: HyperClient,
     http2: bool,
+    /// Which of the clients chosen over time this is.
+    generation: u64,
+}
+
+/// A connection of a client that speaks only HTTP/2 negotiated HTTP/1.1.
+/// Nothing was sent on it.
+#[derive(Debug)]
+struct NoLongerHttp2;
+
+impl std::fmt::Display for NoLongerHttp2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server no longer negotiates HTTP/2")
+    }
+}
+
+impl std::error::Error for NoLongerHttp2 {}
+
+/// Scheme and authority: what a connection is opened to.
+fn origin(uri: &http::Uri) -> (Option<String>, Option<String>) {
+    (
+        uri.scheme_str().map(str::to_owned),
+        uri.authority().map(|authority| authority.as_str().to_owned()),
+    )
 }
 
 impl Clients {
@@ -147,6 +174,7 @@ impl Clients {
             Http2::Upstream => Some(Chosen {
                 client: builder.build(connector.clone()),
                 http2: false,
+                generation: 0,
             }),
             Http2::PriorKnowledge => {
                 shared.set_http2(true);
@@ -155,6 +183,7 @@ impl Clients {
                 Some(Chosen {
                     client: builder.build(connector.clone()),
                     http2: true,
+                    generation: 0,
                 })
             }
             Http2::Negotiate => None,
@@ -165,8 +194,33 @@ impl Clients {
             mode,
             current: Arc::new(std::sync::Mutex::new(current)),
             choosing: tokio::sync::Mutex::new(()),
+            chosen: std::sync::atomic::AtomicU64::new(1),
+            answered: std::sync::atomic::AtomicBool::new(false),
             shared,
         }
+    }
+
+    /// The server answered a request.
+    fn answered(&self) {
+        self.answered
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The error of a request that got no response. Only here can an
+    /// error mean that the server did not process the request: once the
+    /// response has begun, it did.
+    fn request_error(&self, error: hyper::Error) -> HranaError {
+        if not_processed(&error) {
+            return HranaError::NotProcessed(error.to_string());
+        }
+        let never_answered = !self.answered.load(std::sync::atomic::Ordering::Relaxed);
+        if self.mode == Http2::PriorKnowledge && never_answered && !error.is_connect() {
+            return HranaError::Http(format!(
+                "the server does not seem to accept HTTP/2 without negotiating it \
+                 (`http2_prior_knowledge`): {error}"
+            ));
+        }
+        HranaError::Http(error.to_string())
     }
 
     fn current(&self) -> Option<Chosen> {
@@ -198,15 +252,22 @@ impl Clients {
         if http2 {
             builder.http2_only(true);
         }
+        let generation = self
+            .chosen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let connector = FirstSocket {
-            first: Arc::new(std::sync::Mutex::new(Some(socket))),
+            first: Arc::new(std::sync::Mutex::new(Some((origin(uri), socket)))),
             connector: self.connector.clone(),
             http2,
-            current: self.current.clone(),
+            generation,
+            // Not an `Arc`: the client is in `current`, and would keep
+            // itself, its pool and its connections alive for ever.
+            current: Arc::downgrade(&self.current),
         };
         let chosen = Chosen {
             client: builder.build(connector.into_service()),
             http2,
+            generation,
         };
         self.shared.set_http2(http2);
         *self.current.lock().unwrap() = Some(chosen.clone());
@@ -217,11 +278,22 @@ impl Clients {
 /// The connector of a client whose first connection is already open.
 #[derive(Clone)]
 struct FirstSocket {
-    first: Arc<std::sync::Mutex<Option<Box<dyn crate::util::Socket>>>>,
+    /// The connection that is already open, and what it was opened to.
+    #[allow(clippy::type_complexity)]
+    first: Arc<
+        std::sync::Mutex<
+            Option<(
+                (Option<String>, Option<String>),
+                Box<dyn crate::util::Socket>,
+            )>,
+        >,
+    >,
     connector: ConnectorService,
     /// The client speaks HTTP/2 on every connection.
     http2: bool,
-    current: Arc<std::sync::Mutex<Option<Chosen>>>,
+    /// Of the client this is the connector of.
+    generation: u64,
+    current: std::sync::Weak<std::sync::Mutex<Option<Chosen>>>,
 }
 
 impl FirstSocket {
@@ -239,16 +311,27 @@ impl FirstSocket {
     {
         use tower::ServiceExt;
 
-        if let Some(first) = self.first.lock().unwrap().take() {
-            return Ok(first);
+        {
+            // Only for where it was opened to: a stream can be sent to
+            // another host (`base_url`).
+            let mut first = self.first.lock().unwrap();
+            if matches!(&*first, Some((opened_to, _)) if *opened_to == origin(&uri)) {
+                return Ok(first.take().unwrap().1);
+            }
         }
         let socket = self.connector.oneshot(uri).await?;
         if self.http2 && !socket.connected().is_negotiated_h2() {
             // The client would speak HTTP/2 to a server that just chose
             // HTTP/1.1. This connection is of no use; the next request
-            // finds out again what the server speaks.
-            self.current.lock().unwrap().take();
-            return Err("the server no longer negotiates HTTP/2".into());
+            // finds out again what the server speaks. Unless a newer
+            // client has been chosen since: that one stays.
+            if let Some(current) = self.current.upgrade() {
+                let mut current = current.lock().unwrap();
+                if matches!(&*current, Some(chosen) if chosen.generation == self.generation) {
+                    current.take();
+                }
+            }
+            return Err(Box::new(NoLongerHttp2));
         }
         Ok(socket)
     }
@@ -376,7 +459,11 @@ impl HttpSender {
             .map_err(|err| HranaError::Http(format!("{:?}", err)))?;
 
         let client = self.clients.client(req.uri()).await?;
-        let resp = client.request(req).await.map_err(HranaError::from)?;
+        let resp = client
+            .request(req)
+            .await
+            .map_err(|e| self.clients.request_error(e))?;
+        self.clients.answered();
 
         let status = resp.status();
         if status != StatusCode::OK {
@@ -452,13 +539,11 @@ impl HttpSend for HttpSender {
     }
 }
 
+/// Not for the error of a request that got no response: see
+/// `Clients::request_error`.
 impl From<hyper::Error> for HranaError {
     fn from(value: hyper::Error) -> Self {
-        if not_processed(&value) {
-            HranaError::NotProcessed(value.to_string())
-        } else {
-            HranaError::Http(value.to_string())
-        }
+        HranaError::Http(value.to_string())
     }
 }
 
@@ -478,9 +563,19 @@ impl From<hyper::Error> for HranaError {
 /// the connection then ends without their response they fail with an I/O
 /// error, which is not this. A `GOAWAY` that `h2` itself sends, for a
 /// protocol error it found, is not remote, and not this either.
+///
+/// Also not processed: a request that needed a new connection, when the
+/// connection did not negotiate the HTTP/2 the client speaks. Nothing was
+/// sent on it.
+///
+/// Only for the error of a request without a response. After the response
+/// headers, a reset says nothing about what the server did before.
 fn not_processed(error: &hyper::Error) -> bool {
     let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
+        if cause.is::<NoLongerHttp2>() {
+            return true;
+        }
         if let Some(h2) = cause.downcast_ref::<h2::Error>() {
             let refused = h2.is_reset() && h2.reason() == Some(h2::Reason::REFUSED_STREAM);
             return h2.is_remote() && (h2.is_go_away() || refused);
@@ -1025,6 +1120,8 @@ mod test_http2 {
         /// Requests being answered right now, and the most there were.
         answering: Arc<AtomicUsize>,
         most_answering: Arc<AtomicUsize>,
+        /// Connections that the client closed.
+        closed: Arc<AtomicUsize>,
     }
 
     impl Seen {
@@ -1087,6 +1184,7 @@ mod test_http2 {
     /// A server that answers every request, over HTTP/1.1 or HTTP/2 as the
     /// client speaks, after `takes`.
     fn answers(io: DuplexStream, seen: Seen, takes: Duration, max_streams: Option<u32>) {
+        let closed = seen.closed.clone();
         let service = hyper::service::service_fn(move |request: hyper::Request<hyper::Body>| {
             let seen = seen.clone();
             async move {
@@ -1105,7 +1203,48 @@ mod test_http2 {
                 http.http2_max_concurrent_streams(max_streams);
             }
             let _ = http.serve_connection(io, service).await;
+            closed.fetch_add(1, Ordering::SeqCst);
         });
+    }
+
+    /// The other end of a link to `io` on which every byte takes `each_way`
+    /// to arrive, in either direction.
+    fn far_away(io: DuplexStream, each_way: Duration) -> DuplexStream {
+        fn pump(
+            mut from: tokio::io::ReadHalf<DuplexStream>,
+            mut to: tokio::io::WriteHalf<DuplexStream>,
+            each_way: Duration,
+        ) {
+            let (sent, mut arriving) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(read) = from.read(&mut buffer).await {
+                    if read == 0 {
+                        break;
+                    }
+                    let arrives = tokio::time::Instant::now() + each_way;
+                    if sent.send((arrives, buffer[..read].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some((arrives, bytes)) = arriving.recv().await {
+                    tokio::time::sleep_until(arrives).await;
+                    if to.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = to.shutdown().await;
+            });
+        }
+
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let (io_read, io_write) = tokio::io::split(io);
+        let (near_read, near_write) = tokio::io::split(near);
+        pump(io_read, near_write, each_way);
+        pump(near_read, io_write, each_way);
+        far
     }
 
     /// An HTTP/2 server that refuses its first request (`RST_STREAM` with
@@ -1187,8 +1326,10 @@ mod test_http2 {
         });
     }
 
+    /// As `Builder::http2(true)` leaves them.
     fn negotiate() -> HttpClientOptions {
-        let options = HttpClientOptions::remote();
+        let mut options = HttpClientOptions::remote();
+        options.http2 = true;
         assert_eq!(options.http2_mode(), Http2::Negotiate);
         options
     }
@@ -1210,7 +1351,10 @@ mod test_http2 {
         let upstream = HttpClientOptions::default();
         assert_eq!(upstream.http2_mode(), Http2::Upstream);
 
+        // HTTP/2 is asked for: see `Builder::http2` for why.
         let mut options = HttpClientOptions::remote();
+        assert_eq!(options.http2_mode(), Http2::Upstream);
+        options.http2 = true;
         assert_eq!(options.http2_mode(), Http2::Negotiate);
         assert_eq!(
             options.http2_keep_alive_interval,
@@ -1452,14 +1596,178 @@ mod test_http2 {
         // The connection is closed for being idle.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        // The request that opens the second connection fails, without a
-        // byte of HTTP/2 sent to it.
+        // The request that opens the second connection is not sent on it,
+        // not a byte of HTTP/2: it is sent again, over HTTP/1.1, on a third.
+        insert(&sender).await.unwrap();
+
+        let stats = sender.stats();
+        assert_eq!((stats.http2, stats.retries), (Some(false), 1));
+        assert_eq!((seen.connects(), seen.requests()), (3, 2));
+    }
+
+    #[tokio::test]
+    async fn without_retry_the_change_of_mind_fails_one_request() {
+        let mut options = negotiate();
+        options.pool_idle_timeout = Some(Duration::from_millis(20));
+        options.retry = false;
+        let (sender, seen) = database(options, |nth, io, seen| {
+            answers(io, seen, Duration::ZERO, None);
+            nth == 0
+        });
+        insert(&sender).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
         let err = insert(&sender).await.unwrap_err();
+        assert!(err.is_not_processed(), "{err}");
         assert!(err.to_string().contains("no longer negotiates HTTP/2"), "{err}");
         assert_eq!(seen.requests(), 1);
 
         insert(&sender).await.unwrap();
         assert_eq!(sender.stats().http2, Some(false));
+    }
+
+    /// One round trip a request, whatever the protocol: nothing waits for
+    /// an answer of the server before the request is all sent.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_on_a_warm_connection_takes_one_round_trip() {
+        const EACH_WAY: Duration = Duration::from_millis(10);
+
+        let mut prior_knowledge = HttpClientOptions::remote();
+        prior_knowledge.http2_prior_knowledge = true;
+        for (options, http2) in [
+            (negotiate(), true),
+            (negotiate(), false),
+            (prior_knowledge, false),
+            (HttpClientOptions::remote(), false),
+        ] {
+            let mode = options.http2_mode();
+            let (sender, seen) = database(options, move |_, io, seen| {
+                answers(far_away(io, EACH_WAY), seen, Duration::ZERO, None);
+                http2
+            });
+            // Opens the connection.
+            insert(&sender).await.unwrap();
+
+            for _ in 0..5 {
+                let sent = tokio::time::Instant::now();
+                insert(&sender).await.unwrap();
+                assert_eq!(sent.elapsed(), 2 * EACH_WAY, "{mode:?}, HTTP/2: {http2}");
+            }
+            assert_eq!(seen.connects(), 1);
+        }
+    }
+
+    /// The client that was chosen must not keep itself alive.
+    #[tokio::test]
+    async fn dropping_the_database_closes_its_connections() {
+        let mut prior_knowledge = HttpClientOptions::remote();
+        prior_knowledge.http2_prior_knowledge = true;
+        for (mut options, http2) in [
+            (negotiate(), true),
+            (negotiate(), false),
+            (prior_knowledge, false),
+            (HttpClientOptions::remote(), false),
+        ] {
+            // Nothing else closes them.
+            options.pool_idle_timeout = None;
+            let mode = options.http2_mode();
+            let (sender, seen) = database(options, move |_, io, seen| {
+                answers(io, seen, Duration::ZERO, None);
+                http2
+            });
+            insert(&sender).await.unwrap();
+            assert_eq!(seen.closed.load(Ordering::SeqCst), 0);
+
+            drop(sender);
+
+            for _ in 0..100 {
+                if seen.closed.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                seen.closed.load(Ordering::SeqCst),
+                1,
+                "{mode:?}, HTTP/2: {http2}"
+            );
+        }
+    }
+
+    /// A reset after the response has begun says nothing about what the
+    /// server did before it: the status may be the statement's own.
+    #[tokio::test]
+    async fn a_response_cut_short_by_a_refusal_is_not_sent_again_if_it_writes() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(io).await.unwrap();
+                while let Some(Ok((_request, mut respond))) = connection.accept().await {
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    let status = if seen.requests() == 1 { 500 } else { 200 };
+                    let response = http::Response::builder().status(status).body(());
+                    let mut send = respond.send_response(response.unwrap(), false).unwrap();
+                    tokio::spawn(async move {
+                        // Once the client has the headers.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        send.send_reset(h2::Reason::REFUSED_STREAM);
+                    });
+                }
+            });
+            true
+        });
+
+        // Once with a status that is an error, once with 200.
+        for _ in 0..2 {
+            let err = insert(&sender).await.unwrap_err();
+            assert!(!err.is_not_processed(), "{err}");
+        }
+
         assert_eq!(seen.requests(), 2);
+        assert_eq!(sender.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn prior_knowledge_says_so_when_the_server_only_speaks_http1() {
+        let mut options = HttpClientOptions::remote();
+        options.http2_prior_knowledge = true;
+        let (sender, _seen) = database(options, |_, io, _| {
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(|_request| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(hyper::Body::empty()))
+                });
+                let mut http = hyper::server::conn::Http::new();
+                let _ = http.http1_only(true).serve_connection(io, service).await;
+            });
+            false
+        });
+
+        let err = insert(&sender).await.unwrap_err();
+
+        assert!(err.to_string().contains("http2_prior_knowledge"), "{err}");
+    }
+
+    /// A stream can be sent to another host (`base_url`). The connection
+    /// that was opened to find out what the server speaks is not for it.
+    #[tokio::test]
+    async fn the_first_connection_is_only_for_where_it_was_opened_to() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            answers(io, seen, Duration::ZERO, None);
+            true
+        });
+        let elsewhere = HranaStream::open(
+            sender.clone(),
+            "http://elsewhere/v3/pipeline".into(),
+            "http://elsewhere/v3/cursor".into(),
+            "".into(),
+        );
+        // Both find out at once: one opens the connection, to its host.
+        let (here, there) = tokio::join!(
+            insert(&sender),
+            Conn::execute(&elsewhere, "INSERT INTO t VALUES (1)", Params::None)
+        );
+        here.unwrap();
+        there.unwrap();
+
+        assert_eq!((seen.connects(), seen.requests()), (2, 2));
     }
 }

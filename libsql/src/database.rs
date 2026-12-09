@@ -108,10 +108,9 @@ enum DbType {
     Remote {
         url: String,
         auth_token: String,
-        connector: crate::util::ConnectorService,
-        version: Option<String>,
-        namespace: Option<String>,
-        remote_encryption: Option<EncryptionContext>,
+        /// The HTTP client, built once: every connection sends through a
+        /// clone of it, so they all share its pool of open connections.
+        sender: crate::hrana::hyper::HttpSender,
     },
 }
 
@@ -545,10 +544,12 @@ cfg_remote! {
                 db_type: DbType::Remote {
                     url: url.into(),
                     auth_token: auth_token.into(),
-                    connector: crate::util::ConnectorService::new(svc),
-                    version,
-                    namespace: None,
-                    remote_encryption: None
+                    sender: crate::hrana::hyper::HttpSender::new(
+                        crate::util::ConnectorService::new(svc),
+                        version.as_deref(),
+                        None,
+                        None,
+                    ),
                 },
                 max_write_replication_index: Default::default(),
             })
@@ -732,21 +733,13 @@ impl Database {
             DbType::Remote {
                 url,
                 auth_token,
-                connector,
-                version,
-                namespace,
-                remote_encryption,
+                sender,
             } => {
-                let conn = std::sync::Arc::new(
-                    crate::hrana::connection::HttpConnection::new_with_connector(
-                        url,
-                        auth_token,
-                        connector.clone(),
-                        version.as_ref().map(|s| s.as_str()),
-                        namespace.as_ref().map(|s| s.as_str()),
-                        remote_encryption.clone(),
-                    ),
-                );
+                let conn = std::sync::Arc::new(crate::hrana::connection::HttpConnection::new(
+                    url.clone(),
+                    auth_token.clone(),
+                    sender.clone(),
+                ));
 
                 Ok(Connection { conn })
             }

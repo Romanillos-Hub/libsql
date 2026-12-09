@@ -22,6 +22,14 @@ use super::StmtResultRows;
 
 pub type ByteStream = Box<dyn Stream<Item = std::io::Result<Bytes>> + Send + Sync + Unpin>;
 
+/// Settings of the HTTP client that a remote database's connections share.
+/// `None` keeps the `hyper` default.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HttpClientOptions {
+    pub(crate) pool_idle_timeout: Option<Duration>,
+    pub(crate) pool_max_idle_per_host: Option<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub struct HttpSender {
     inner: hyper::Client<ConnectorService, hyper::Body>,
@@ -40,12 +48,40 @@ impl HttpSender {
             crate::database::EncryptionContext,
         >,
     ) -> Self {
+        Self::with_options(
+            connector,
+            version,
+            namespace,
+            #[cfg(any(feature = "remote", feature = "sync"))]
+            remote_encryption,
+            &HttpClientOptions::default(),
+        )
+    }
+
+    /// Builds the HTTP client with `options`. Clones of the sender share the
+    /// client, and with it the pool of open connections to the server.
+    pub(crate) fn with_options(
+        connector: ConnectorService,
+        version: Option<&str>,
+        namespace: Option<&str>,
+        #[cfg(any(feature = "remote", feature = "sync"))] remote_encryption: Option<
+            crate::database::EncryptionContext,
+        >,
+        options: &HttpClientOptions,
+    ) -> Self {
         let ver = version.unwrap_or(env!("CARGO_PKG_VERSION"));
 
         let version = HeaderValue::try_from(format!("libsql-remote-{ver}")).unwrap();
         let namespace = namespace.map(|v| HeaderValue::try_from(v).unwrap());
 
-        let inner = hyper::Client::builder().build(connector);
+        let mut builder = hyper::Client::builder();
+        if let Some(timeout) = options.pool_idle_timeout {
+            builder.pool_idle_timeout(timeout);
+        }
+        if let Some(max_idle) = options.pool_max_idle_per_host {
+            builder.pool_max_idle_per_host(max_idle);
+        }
+        let inner = builder.build(connector);
         Self {
             inner,
             version,

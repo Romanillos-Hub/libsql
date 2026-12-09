@@ -65,6 +65,8 @@ impl Builder<()> {
                         namespace: None,
                         #[cfg(any(feature = "remote", feature = "sync"))]
                         remote_encryption: None,
+                        #[cfg(feature = "remote")]
+                        http: Default::default(),
                     },
                     encryption_config: None,
                     read_your_writes: true,
@@ -111,6 +113,8 @@ impl Builder<()> {
                         version: None,
                         namespace: None,
                         remote_encryption: None,
+                        #[cfg(feature = "remote")]
+                        http: Default::default(),
                     },
                     connector: None,
                     read_your_writes: true,
@@ -134,6 +138,7 @@ impl Builder<()> {
                     version: None,
                     namespace: None,
                     remote_encryption: None,
+                    http: Default::default(),
                 },
             }
         }
@@ -150,6 +155,8 @@ cfg_replication_or_remote_or_sync! {
         namespace: Option<String>,
         #[cfg(any(feature = "remote", feature = "sync"))]
         remote_encryption: Option<EncryptionContext>,
+        #[cfg(feature = "remote")]
+        http: crate::hrana::hyper::HttpClientOptions,
     }
 }
 
@@ -797,6 +804,26 @@ cfg_remote! {
             self
         }
 
+        /// How long the HTTP client keeps an idle connection to the server
+        /// before closing it. Set it below the idle timeout of the server (or
+        /// of the proxy in front of it), so the client does not reuse a
+        /// connection the other side has already closed.
+        ///
+        /// Default: the `hyper` default, 90 seconds.
+        pub fn pool_idle_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
+            self.inner.http.pool_idle_timeout = Some(timeout);
+            self
+        }
+
+        /// How many idle connections to the server the HTTP client keeps.
+        /// `0` closes every connection after its request.
+        ///
+        /// Default: the `hyper` default, no limit.
+        pub fn pool_max_idle_per_host(mut self, max_idle: usize) -> Builder<Remote> {
+            self.inner.http.pool_max_idle_per_host = Some(max_idle);
+            self
+        }
+
         /// Build the remote database client.
         pub async fn build(self) -> Result<Database> {
             let Remote {
@@ -806,6 +833,7 @@ cfg_remote! {
                 version,
                 namespace,
                 remote_encryption,
+                http,
             } = self.inner;
 
             let connector = if let Some(connector) = connector {
@@ -825,10 +853,13 @@ cfg_remote! {
                 db_type: DbType::Remote {
                     url,
                     auth_token,
-                    connector,
-                    version,
-                    namespace,
-                    remote_encryption
+                    sender: crate::hrana::hyper::HttpSender::with_options(
+                        connector,
+                        version.as_deref(),
+                        namespace.as_deref(),
+                        remote_encryption,
+                        &http,
+                    ),
                 },
                 max_write_replication_index: Default::default(),
             })

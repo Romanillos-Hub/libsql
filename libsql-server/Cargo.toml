@@ -36,7 +36,7 @@ hyper-rustls = { git = "https://github.com/rustls/hyper-rustls.git", rev = "163b
 hyper-tungstenite = "0.11"
 itertools = "0.10.5"
 jsonwebtoken = "9"
-libsql = { path = "../libsql/", optional = true }
+libsql = { package = "libsql-remote-pooled", path = "../libsql/", optional = true }
 libsql_replication = { path = "../libsql-replication" }
 metrics = "0.21.1"
 metrics-util = "0.15"
@@ -101,7 +101,7 @@ arbitrary = { version = "1.3.0", features = ["derive_arbitrary"] }
 env_logger = "0.10"
 hyper = { workspace = true, features = ["client"] }
 insta = { version = "1.26.0", features = ["json"] }
-libsql = { path = "../libsql/"}
+libsql = { package = "libsql-remote-pooled", path = "../libsql/"}
 libsql-client = { version = "0.6.5", default-features = false, features = ["reqwest_backend"] }
 proptest = "1.0.0"
 rand = "0.8.5"

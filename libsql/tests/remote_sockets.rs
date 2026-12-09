@@ -11,7 +11,7 @@
 //!
 //! LIBSQL_TEST_URL=http://127.0.0.1:58231 \
 //! LIBSQL_TEST_METRICS_URL=http://127.0.0.1:58232/metrics \
-//!     cargo test -p libsql --test remote_sockets -- --ignored --nocapture
+//!     cargo test -p libsql-remote-pooled --test remote_sockets -- --ignored --nocapture
 //! ```
 //!
 //! `LIBSQL_TEST_URL` must be `http://`: the proxy passes bytes through, so

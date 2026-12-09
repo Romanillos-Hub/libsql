@@ -80,10 +80,10 @@ jobs:
       - uses: taiki-e/install-action@cargo-hack
       - uses: taiki-e/install-action@cargo-udeps
       - uses: Swatinem/rust-cache@v2
-      - run: cargo +nightly hack udeps -p libsql --each-feature
-      - run: RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check -p libsql --no-default-features --features core 
-      - run: RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check -p libsql --no-default-features --features replication 
-      - run: RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check -p libsql --no-default-features --features remote
+      - run: cargo +nightly hack udeps -p libsql-remote-pooled --each-feature
+      - run: RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check -p libsql-remote-pooled --no-default-features --features core 
+      - run: RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check -p libsql-remote-pooled --no-default-features --features replication 
+      - run: RUSTFLAGS="-D warnings --cfg tokio_unstable" cargo check -p libsql-remote-pooled --no-default-features --features remote
 
   test:
     runs-on: ubuntu-latest
@@ -249,7 +249,7 @@ jobs:
       - name: build libsql all features
         run: |
           cargo clean -p libsql-ffi
-          cargo build -p libsql --all-features --release --target x86_64-pc-windows-msvc
+          cargo build -p libsql-remote-pooled --all-features --release --target x86_64-pc-windows-msvc
 
   # test-rust-wasm:
   #   runs-on: ubuntu-latest
@@ -285,4 +285,4 @@ jobs:
   #         restore-keys: ${{ runner.os }}-cargo-
 
   #     - name: Run check
-  #       run: cargo check --verbose -p libsql --target wasm32-unknown-unknown --no-default-features --features cloudflare
+  #       run: cargo check --verbose -p libsql-remote-pooled --target wasm32-unknown-unknown --no-default-features --features cloudflare

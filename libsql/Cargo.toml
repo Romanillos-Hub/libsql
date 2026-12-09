@@ -1,11 +1,20 @@
 [package]
-name = "libsql"
-version.workspace = true
+# RomanillosHub's fork of the `libsql` crate: see README.md. The library is
+# still called `libsql`, so depending on it needs no change in the code:
+#
+#   libsql = { package = "libsql-remote-pooled", version = "0.10.0-hub.1" }
+name = "libsql-remote-pooled"
+# <the upstream version this is based on>-hub.<our revision>
+version = "0.10.0-hub.1"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
-repository.workspace = true
-description = "The libSQL database library"
+repository = "https://github.com/Romanillos-Hub/libsql"
+description = "The libSQL database library, with remote connections that share sockets and leave no streams on the server"
+readme = "README.md"
+
+[lib]
+name = "libsql"
 
 [dependencies]
 tracing = { version = "0.1.37", default-features = false }

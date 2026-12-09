@@ -2957,6 +2957,7 @@ dependencies = [
  "criterion",
  "fallible-iterator 0.3.0",
  "futures",
+ "h2",
  "http 0.2.12",
  "hyper",
  "hyper-rustls 0.25.0",

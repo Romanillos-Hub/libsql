@@ -232,7 +232,9 @@ impl Connection {
     /// close the TCP connection it is on: the next request pays for a new
     /// connection and, over `https`, a new TLS handshake. Nothing else is
     /// lost, and a transaction goes on. If you only want the first rows,
-    /// use [`Connection::query`] with a `LIMIT`.
+    /// use [`Connection::query`] with a `LIMIT`. Over HTTP/2 dropping them
+    /// costs nothing: the client gives up a stream of the connection, which
+    /// the other requests go on using.
     ///
     /// Outside a transaction the rows also cost a stream on the server for
     /// as long as they are being read, and a second, small request to close

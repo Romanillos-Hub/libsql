@@ -1088,3 +1088,218 @@ fn a_request_the_server_does_not_answer_times_out() {
 
     sim.run().unwrap();
 }
+
+#[test]
+fn over_http2_a_burst_shares_one_tcp_connection() {
+    const TASKS: i64 = 64;
+
+    // Messages take any time up to 100 ms: over HTTP/1.1 that is when the
+    // client opens more connections than it needs.
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(connector.clone())
+            .http2_prior_knowledge(true)
+            .build()
+            .await?;
+        // A burst on a cold pool: nothing was sent yet.
+        assert_eq!(connector.connects(), 0);
+
+        let tasks = (0..TASKS).map(|i| {
+            let db = &db;
+            async move {
+                let conn = db.connect()?;
+                let mut rows = conn.query("select ? + 1", [i]).await?;
+                let value: i64 = rows.next().await?.unwrap().get(0)?;
+                libsql::Result::Ok(value)
+            }
+        });
+        let values = futures::future::try_join_all(tasks).await?;
+        assert_eq!(values, (1..=TASKS).collect::<Vec<_>>());
+        assert_eq!(connector.connects(), 1);
+
+        // And with writes, on the warm connection.
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        let tasks = (0..TASKS).map(|i| {
+            let db = &db;
+            async move {
+                let conn = db.connect()?;
+                conn.execute("insert into t(x) values (?)", [i]).await?;
+                let stats = db.stats().unwrap();
+                assert!(stats.in_flight <= 16, "{stats:?}");
+                libsql::Result::Ok(())
+            }
+        });
+        futures::future::try_join_all(tasks).await?;
+        assert_eq!(count(&conn).await?, TASKS);
+
+        assert_eq!(connector.connects(), 1);
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.http2, Some(true));
+        assert_eq!((stats.connects, stats.retries), (1, 0));
+        assert_eq!(stats.requests, 2 * TASKS as u64 + 2);
+        assert_open_streams(0);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn over_http2_transactions_run_beside_plain_statements() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(connector.clone())
+            .http2_prior_knowledge(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        let tx1 = conn.transaction().await?;
+        let tx2 = conn
+            .transaction_with_behavior(TransactionBehavior::ReadOnly)
+            .await?;
+        tx1.execute("insert into t(x) values (1)", ()).await?;
+        // All at once, on the one connection.
+        let (in_tx1, in_tx2, outside, streamed) =
+            tokio::join!(count(&tx1), count(&tx2), count(&conn), async {
+                let mut rows = conn.query_stream("select 1", ()).await?;
+                rows.next().await?.unwrap().get::<i64>(0)
+            });
+        assert_eq!((in_tx1?, in_tx2?, outside?, streamed?), (1, 0, 0, 1));
+        // Once the stream of the streamed rows is closed.
+        settle().await;
+        assert_open_streams(2);
+        tx1.commit().await?;
+        tx2.rollback().await?;
+        assert_eq!(count(&conn).await?, 1);
+
+        // A query whose rows are not read, in a transaction and outside.
+        let tx = conn.transaction().await?;
+        tx.query("select x from t", ()).await?;
+        tx.commit().await?;
+        conn.query("select x from t", ()).await?;
+        // Streamed rows dropped early cost one stream of the connection,
+        // not the connection.
+        conn.execute(
+            "insert into t(x) select value from generate_series(2, 40)",
+            (),
+        )
+        .await?;
+        let mut rows = conn.query_stream("select x from t order by x", ()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+        drop(rows);
+        settle().await;
+        assert_eq!(count(&conn).await?, 40);
+
+        assert_eq!(connector.connects(), 1);
+        assert_eq!(db.stats().unwrap().http2, Some(true));
+        assert_open_streams(0);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn over_http2_statements_work_again_after_a_server_restart() {
+    const STARTED: usize = 1;
+    const RESTARTED: usize = 2;
+
+    let mut sim = sim();
+    let tmp = tempdir().unwrap();
+    let path: Arc<Path> = tmp.path().to_owned().into();
+    sim.host("primary", move || server_at(path.clone()));
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let client_phase = phase.clone();
+    sim.client("client", async move {
+        let connector = CountingConnector::default();
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(connector.clone())
+            .http2_prior_knowledge(true)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        conn.execute("insert into t(x) values (1)", ()).await?;
+        let tx = conn.transaction().await?;
+        tx.execute("insert into t(x) values (2)", ()).await?;
+        assert_eq!(connector.connects(), 1);
+
+        client_phase.store(STARTED, Ordering::SeqCst);
+        while client_phase.load(Ordering::SeqCst) != RESTARTED {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Time for the server to listen again.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // The one connection went with the server. A statement that reads
+        // is sent again if it was sent into the dead connection.
+        assert_eq!(count(&conn).await?, 1);
+        assert_eq!(connector.connects(), 2);
+        conn.execute("insert into t(x) values (3)", ()).await?;
+        // The transaction is lost, and says so.
+        let err = tx
+            .execute("insert into t(x) values (4)", ())
+            .await
+            .unwrap_err();
+        assert!(err.is_transaction_lost(), "{err}");
+        assert_eq!(count(&conn).await?, 2);
+        assert_eq!(connector.connects(), 2);
+
+        Ok(())
+    });
+
+    while phase.load(Ordering::SeqCst) != STARTED {
+        sim.step().unwrap();
+    }
+    sim.bounce("primary");
+    phase.store(RESTARTED, Ordering::SeqCst);
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn over_http2_an_idle_connection_is_closed_and_replaced() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(connector.clone())
+            .http2_prior_knowledge(true)
+            .pool_idle_timeout(Duration::from_secs(5))
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        // Used within the timeout, the connection stays.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(count(&conn).await?, 0);
+        }
+        assert_eq!(connector.connects(), 1);
+
+        // Left alone for longer, it is closed, and the next statement
+        // opens another.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        conn.execute("insert into t(x) values (1)", ()).await?;
+        assert_eq!(count(&conn).await?, 1);
+        assert_eq!(connector.connects(), 2);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}

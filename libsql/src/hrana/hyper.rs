@@ -39,6 +39,29 @@ pub(crate) struct HttpClientOptions {
     pub(crate) retry: bool,
     /// `None`: wait for ever.
     pub(crate) request_timeout: Option<Duration>,
+    /// Use HTTP/2 if the server negotiates it.
+    pub(crate) http2: bool,
+    /// Use HTTP/2 without asking. Goes before `http2`.
+    pub(crate) http2_prior_knowledge: bool,
+    /// `None`: no pings.
+    pub(crate) http2_keep_alive_interval: Option<Duration>,
+    pub(crate) http2_keep_alive_timeout: Duration,
+    pub(crate) http2_keep_alive_while_idle: bool,
+}
+
+/// Whether the client speaks HTTP/2 to the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Http2 {
+    /// As upstream: whatever each connection negotiated, which is HTTP/1.1
+    /// with the connectors this crate builds for it.
+    #[default]
+    Upstream,
+    /// If the first connection negotiated it (ALPN, on TLS): then all
+    /// requests share one connection. HTTP/1.1 otherwise.
+    Negotiate,
+    /// Always, without asking: for servers known to speak it, also over
+    /// plain TCP ("prior knowledge").
+    PriorKnowledge,
 }
 
 impl HttpClientOptions {
@@ -46,6 +69,18 @@ impl HttpClientOptions {
     pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 16;
     pub(crate) const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
     pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+    pub(crate) const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+    pub(crate) const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    pub(crate) fn http2_mode(&self) -> Http2 {
+        if self.http2_prior_knowledge {
+            Http2::PriorKnowledge
+        } else if self.http2 {
+            Http2::Negotiate
+        } else {
+            Http2::Upstream
+        }
+    }
 
     /// What a remote `Database` uses unless its builder says otherwise.
     pub(crate) fn remote() -> Self {
@@ -56,13 +91,172 @@ impl HttpClientOptions {
             acquire_timeout: Some(Self::DEFAULT_ACQUIRE_TIMEOUT),
             retry: true,
             request_timeout: Some(Self::DEFAULT_REQUEST_TIMEOUT),
+            http2: true,
+            http2_prior_knowledge: false,
+            http2_keep_alive_interval: Some(Self::DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL),
+            http2_keep_alive_timeout: Self::DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            http2_keep_alive_while_idle: false,
         }
+    }
+}
+
+type HyperClient = hyper::Client<ConnectorService, hyper::Body>;
+
+/// The HTTP client of a database, and how it came to speak the protocol it
+/// speaks.
+///
+/// hyper shares one HTTP/2 connection among requests, and opens no second
+/// one while the first is being set up, only when it is told beforehand
+/// that every connection is HTTP/2. Left to find out per connection (ALPN),
+/// it opens one connection per request that arrives before the first
+/// connection is up: a burst on a cold pool costs as many TLS handshakes as
+/// with HTTP/1.1.
+///
+/// So with [`Http2::Negotiate`] the client is built at the first request:
+/// one connection is opened, by this type, and what it negotiated decides.
+/// HTTP/2: a client told that every connection is HTTP/2. Otherwise: a
+/// client as before. Either way the connection that was opened is the
+/// first one the client uses. Requests that arrive meanwhile wait for the
+/// decision, which they would have had to wait a connection for anyway.
+#[derive(Debug)]
+struct Clients {
+    builder: hyper::client::Builder,
+    /// Counts the connections it opens.
+    connector: ConnectorService,
+    mode: Http2,
+    current: Arc<std::sync::Mutex<Option<Chosen>>>,
+    /// Held while the first connection is opened.
+    choosing: tokio::sync::Mutex<()>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Clone, Debug)]
+struct Chosen {
+    client: HyperClient,
+    http2: bool,
+}
+
+impl Clients {
+    fn new(
+        builder: hyper::client::Builder,
+        connector: ConnectorService,
+        mode: Http2,
+        shared: Arc<Shared>,
+    ) -> Self {
+        let current = match mode {
+            Http2::Upstream => Some(Chosen {
+                client: builder.build(connector.clone()),
+                http2: false,
+            }),
+            Http2::PriorKnowledge => {
+                shared.set_http2(true);
+                let mut builder = builder.clone();
+                builder.http2_only(true);
+                Some(Chosen {
+                    client: builder.build(connector.clone()),
+                    http2: true,
+                })
+            }
+            Http2::Negotiate => None,
+        };
+        Clients {
+            builder,
+            connector,
+            mode,
+            current: Arc::new(std::sync::Mutex::new(current)),
+            choosing: tokio::sync::Mutex::new(()),
+            shared,
+        }
+    }
+
+    fn current(&self) -> Option<Chosen> {
+        self.current.lock().unwrap().clone()
+    }
+
+    /// The client to send a request to `uri` with.
+    async fn client(&self, uri: &http::Uri) -> Result<HyperClient> {
+        if let Some(chosen) = self.current() {
+            return Ok(chosen.client);
+        }
+        let _choosing = self.choosing.lock().await;
+        if let Some(chosen) = self.current() {
+            return Ok(chosen.client);
+        }
+        debug_assert_eq!(self.mode, Http2::Negotiate);
+
+        use tower::ServiceExt;
+        let socket = self
+            .connector
+            .clone()
+            .oneshot(uri.clone())
+            .await
+            .map_err(|e| HranaError::Http(format!("error trying to connect: {e}")))?;
+        let http2 = socket.connected().is_negotiated_h2();
+        tracing::debug!("the server negotiated HTTP/{}", if http2 { "2" } else { "1.1" });
+
+        let mut builder = self.builder.clone();
+        if http2 {
+            builder.http2_only(true);
+        }
+        let connector = FirstSocket {
+            first: Arc::new(std::sync::Mutex::new(Some(socket))),
+            connector: self.connector.clone(),
+            http2,
+            current: self.current.clone(),
+        };
+        let chosen = Chosen {
+            client: builder.build(connector.into_service()),
+            http2,
+        };
+        self.shared.set_http2(http2);
+        *self.current.lock().unwrap() = Some(chosen.clone());
+        Ok(chosen.client)
+    }
+}
+
+/// The connector of a client whose first connection is already open.
+#[derive(Clone)]
+struct FirstSocket {
+    first: Arc<std::sync::Mutex<Option<Box<dyn crate::util::Socket>>>>,
+    connector: ConnectorService,
+    /// The client speaks HTTP/2 on every connection.
+    http2: bool,
+    current: Arc<std::sync::Mutex<Option<Chosen>>>,
+}
+
+impl FirstSocket {
+    fn into_service(self) -> ConnectorService {
+        ConnectorService::new(tower::service_fn(move |uri: http::Uri| {
+            let this = self.clone();
+            async move { this.connect(uri).await }
+        }))
+    }
+
+    async fn connect(
+        self,
+        uri: http::Uri,
+    ) -> std::result::Result<Box<dyn crate::util::Socket>, Box<dyn std::error::Error + Send + Sync>>
+    {
+        use tower::ServiceExt;
+
+        if let Some(first) = self.first.lock().unwrap().take() {
+            return Ok(first);
+        }
+        let socket = self.connector.oneshot(uri).await?;
+        if self.http2 && !socket.connected().is_negotiated_h2() {
+            // The client would speak HTTP/2 to a server that just chose
+            // HTTP/1.1. This connection is of no use; the next request
+            // finds out again what the server speaks.
+            self.current.lock().unwrap().take();
+            return Err("the server no longer negotiates HTTP/2".into());
+        }
+        Ok(socket)
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct HttpSender {
-    inner: hyper::Client<ConnectorService, hyper::Body>,
+    clients: Arc<Clients>,
     version: HeaderValue,
     namespace: Option<HeaderValue>,
     #[cfg(any(feature = "remote", feature = "sync"))]
@@ -117,6 +311,15 @@ impl HttpSender {
         if let Some(max_idle) = max_idle {
             builder.pool_max_idle_per_host(max_idle);
         }
+        if options.http2_mode() != Http2::Upstream {
+            // hyper's flow-control windows are its defaults, 2 MiB a stream
+            // and 5 MiB a connection: enough for a response to arrive
+            // without waiting for window updates, in all but the largest.
+            builder
+                .http2_keep_alive_interval(options.http2_keep_alive_interval)
+                .http2_keep_alive_timeout(options.http2_keep_alive_timeout)
+                .http2_keep_alive_while_idle(options.http2_keep_alive_while_idle);
+        }
         let shared = Shared::new(
             options.max_concurrent_requests,
             options.acquire_timeout,
@@ -133,9 +336,9 @@ impl HttpSender {
                 uri
             }))
         };
-        let inner = builder.build(connector);
+        let clients = Clients::new(builder, connector, options.http2_mode(), shared.clone());
         Self {
-            inner,
+            clients: Arc::new(clients),
             version,
             namespace,
             #[cfg(any(feature = "remote", feature = "sync"))]
@@ -172,7 +375,8 @@ impl HttpSender {
             .body(hyper::Body::from(body))
             .map_err(|err| HranaError::Http(format!("{:?}", err)))?;
 
-        let resp = self.inner.request(req).await.map_err(HranaError::from)?;
+        let client = self.clients.client(req.uri()).await?;
+        let resp = client.request(req).await.map_err(HranaError::from)?;
 
         let status = resp.status();
         if status != StatusCode::OK {
@@ -250,8 +454,40 @@ impl HttpSend for HttpSender {
 
 impl From<hyper::Error> for HranaError {
     fn from(value: hyper::Error) -> Self {
-        HranaError::Http(value.to_string())
+        if not_processed(&value) {
+            HranaError::NotProcessed(value.to_string())
+        } else {
+            HranaError::Http(value.to_string())
+        }
     }
+}
+
+/// Whether an HTTP/2 server said, in so many words, that it did not and will
+/// not process the request, so that sending it again cannot run it twice
+/// (RFC 9113, sections 6.8 and 8.7):
+///
+/// - `RST_STREAM` with `REFUSED_STREAM`: "the stream is being closed prior
+///   to any processing having occurred";
+/// - `GOAWAY` with a last stream id below the request's stream: "streams
+///   with higher-numbered identifiers were not or will not be processed".
+///
+/// `h2` gives the error of a received `GOAWAY` (remote, [`h2::Error::is_go_away`])
+/// only to the streams above the frame's last stream id
+/// (`Streams::recv_go_away`), and to requests it has not sent yet. The
+/// streams at or below it, which the server may have processed, go on; if
+/// the connection then ends without their response they fail with an I/O
+/// error, which is not this. A `GOAWAY` that `h2` itself sends, for a
+/// protocol error it found, is not remote, and not this either.
+fn not_processed(error: &hyper::Error) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if let Some(h2) = cause.downcast_ref::<h2::Error>() {
+            let refused = h2.is_reset() && h2.reason() == Some(h2::Reason::REFUSED_STREAM);
+            return h2.is_remote() && (h2.is_go_away() || refused);
+        }
+        source = cause.source();
+    }
+    false
 }
 
 impl HttpConnection<HttpSender> {
@@ -712,5 +948,518 @@ mod test {
         assert!(!closes(&stream, "INSERT INTO t VALUES (1)"));
         assert!(closes(&stream, "COMMIT"));
         assert!(closes(&stream, "ROLLBACK"));
+    }
+}
+
+/// HTTP/2: which protocol the client ends up speaking, how many connections
+/// it opens, and which failed requests it sends again. Against servers in
+/// memory, each at the other end of a [`tokio::io::duplex`].
+#[cfg(test)]
+mod test_http2 {
+    use super::{Http2, HttpClientOptions, HttpSender};
+    use crate::connection::Conn;
+    use crate::hrana::fake::{batch, close, pipeline};
+    use crate::hrana::stream::HranaStream;
+    use crate::params::Params;
+    use crate::util::ConnectorService;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+
+    /// The client's end of a connection, saying what "TLS" negotiated.
+    struct Socket {
+        io: DuplexStream,
+        negotiated_h2: bool,
+    }
+
+    impl hyper::client::connect::Connection for Socket {
+        fn connected(&self) -> hyper::client::connect::Connected {
+            let connected = hyper::client::connect::Connected::new();
+            if self.negotiated_h2 {
+                connected.negotiated_h2()
+            } else {
+                connected
+            }
+        }
+    }
+
+    impl AsyncRead for Socket {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Socket {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.io).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+
+    /// What the servers have seen.
+    #[derive(Clone, Default)]
+    struct Seen {
+        connects: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+        /// Requests being answered right now, and the most there were.
+        answering: Arc<AtomicUsize>,
+        most_answering: Arc<AtomicUsize>,
+    }
+
+    impl Seen {
+        fn connects(&self) -> usize {
+            self.connects.load(Ordering::SeqCst)
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A database whose connections are served in memory. `serve` gets the
+    /// number of the connection, from 0, and the server's end of it, and
+    /// says whether HTTP/2 was "negotiated" for it.
+    fn database(
+        options: HttpClientOptions,
+        serve: impl Fn(usize, DuplexStream, Seen) -> bool + Send + Sync + 'static,
+    ) -> (HttpSender, Seen) {
+        let seen = Seen::default();
+        let serve = Arc::new(serve);
+        let connector = {
+            let seen = seen.clone();
+            tower::service_fn(move |_uri: http::Uri| {
+                let nth = seen.connects.fetch_add(1, Ordering::SeqCst);
+                let (client, server) = tokio::io::duplex(1 << 16);
+                let negotiated_h2 = serve(nth, server, seen.clone());
+                async move {
+                    let socket: Box<dyn crate::util::Socket> = Box::new(Socket {
+                        io: client,
+                        negotiated_h2,
+                    });
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(socket)
+                }
+            })
+        };
+        let sender = HttpSender::with_options(
+            ConnectorService::new(connector),
+            None,
+            None,
+            None,
+            &options,
+        );
+        (sender, seen)
+    }
+
+    fn stream(sender: &HttpSender) -> HranaStream<HttpSender> {
+        HranaStream::open(
+            sender.clone(),
+            "http://db/v3/pipeline".into(),
+            "http://db/v3/cursor".into(),
+            "".into(),
+        )
+    }
+
+    fn answer() -> String {
+        pipeline(None, [batch(), close()]).to_string()
+    }
+
+    /// A server that answers every request, over HTTP/1.1 or HTTP/2 as the
+    /// client speaks, after `takes`.
+    fn answers(io: DuplexStream, seen: Seen, takes: Duration, max_streams: Option<u32>) {
+        let service = hyper::service::service_fn(move |request: hyper::Request<hyper::Body>| {
+            let seen = seen.clone();
+            async move {
+                seen.requests.fetch_add(1, Ordering::SeqCst);
+                let answering = seen.answering.fetch_add(1, Ordering::SeqCst) + 1;
+                seen.most_answering.fetch_max(answering, Ordering::SeqCst);
+                let _ = hyper::body::to_bytes(request.into_body()).await;
+                tokio::time::sleep(takes).await;
+                seen.answering.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, std::convert::Infallible>(hyper::Response::new(hyper::Body::from(answer())))
+            }
+        });
+        tokio::spawn(async move {
+            let mut http = hyper::server::conn::Http::new();
+            if let Some(max_streams) = max_streams {
+                http.http2_max_concurrent_streams(max_streams);
+            }
+            let _ = http.serve_connection(io, service).await;
+        });
+    }
+
+    /// An HTTP/2 server that refuses its first request (`RST_STREAM` with
+    /// `REFUSED_STREAM`) and answers the rest.
+    fn refuses_its_first_request(io: DuplexStream, seen: Seen) {
+        tokio::spawn(async move {
+            let mut connection = h2::server::handshake(io).await.unwrap();
+            let mut first = true;
+            while let Some(Ok((request, mut respond))) = connection.accept().await {
+                seen.requests.fetch_add(1, Ordering::SeqCst);
+                if std::mem::take(&mut first) {
+                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut body = request.into_body();
+                    while let Some(Ok(chunk)) = body.data().await {
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                    }
+                    let mut send = respond
+                        .send_response(http::Response::new(()), false)
+                        .unwrap();
+                    send.send_data(answer().into(), true).unwrap();
+                });
+            }
+        });
+    }
+
+    /// An HTTP/2 server, by hand, that reads one request to its end and
+    /// answers with `GOAWAY`, naming `last_stream_id` as the last stream it
+    /// has processed or will. The request is on stream 1. Then it closes
+    /// the connection, at once or when the client does.
+    fn goes_away_after_a_request(mut io: DuplexStream, seen: Seen, last_stream_id: u32) {
+        const DATA: u8 = 0;
+        const HEADERS: u8 = 1;
+        const SETTINGS: u8 = 4;
+        const END_STREAM: u8 = 1;
+        const ACK: u8 = 1;
+
+        tokio::spawn(async move {
+            let mut preface = [0; 24];
+            io.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            // Its own, empty, SETTINGS.
+            io.write_all(&[0, 0, 0, SETTINGS, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut gone = false;
+            loop {
+                let mut header = [0; 9];
+                if io.read_exact(&mut header).await.is_err() {
+                    return;
+                }
+                let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                let (kind, flags) = (header[3], header[4]);
+                let mut payload = vec![0; length as usize];
+                io.read_exact(&mut payload).await.unwrap();
+
+                if kind == SETTINGS && flags & ACK == 0 {
+                    io.write_all(&[0, 0, 0, SETTINGS, ACK, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                }
+                let ends_request = matches!(kind, DATA | HEADERS) && flags & END_STREAM != 0;
+                if ends_request && !gone {
+                    gone = true;
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    // GOAWAY: 8 bytes, on stream 0: last stream id, NO_ERROR.
+                    let mut frame = vec![0, 0, 8, 7, 0, 0, 0, 0, 0];
+                    frame.extend_from_slice(&last_stream_id.to_be_bytes());
+                    frame.extend_from_slice(&[0, 0, 0, 0]);
+                    io.write_all(&frame).await.unwrap();
+                    if last_stream_id >= 1 {
+                        // It took the request, and dies before answering.
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    fn negotiate() -> HttpClientOptions {
+        let options = HttpClientOptions::remote();
+        assert_eq!(options.http2_mode(), Http2::Negotiate);
+        options
+    }
+
+    async fn insert(sender: &HttpSender) -> crate::Result<u64> {
+        Conn::execute(&stream(sender), "INSERT INTO t VALUES (1)", Params::None).await
+    }
+
+    /// Runs `statements` inserts at the same time.
+    async fn burst(sender: &HttpSender, statements: usize) {
+        let all = (0..statements).map(|_| insert(sender));
+        for result in futures::future::join_all(all).await {
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn a_remote_database_negotiates_http2_unless_told_otherwise() {
+        let upstream = HttpClientOptions::default();
+        assert_eq!(upstream.http2_mode(), Http2::Upstream);
+
+        let mut options = HttpClientOptions::remote();
+        assert_eq!(options.http2_mode(), Http2::Negotiate);
+        assert_eq!(
+            options.http2_keep_alive_interval,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(options.http2_keep_alive_timeout, Duration::from_secs(10));
+        assert!(!options.http2_keep_alive_while_idle);
+
+        options.http2 = false;
+        assert_eq!(options.http2_mode(), Http2::Upstream);
+        options.http2_prior_knowledge = true;
+        assert_eq!(options.http2_mode(), Http2::PriorKnowledge);
+    }
+
+    #[tokio::test]
+    async fn a_burst_shares_one_connection_when_the_server_negotiates_http2() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            answers(io, seen, Duration::from_millis(5), None);
+            true
+        });
+        assert_eq!(sender.stats().http2, None, "not known yet");
+
+        // On a cold pool: every request finds no connection.
+        burst(&sender, 16).await;
+
+        assert_eq!(seen.connects(), 1);
+        assert_eq!(seen.requests(), 16);
+        assert!(seen.most_answering.load(Ordering::SeqCst) > 1);
+        let stats = sender.stats();
+        assert_eq!((stats.http2, stats.connects), (Some(true), 1));
+    }
+
+    #[tokio::test]
+    async fn the_client_speaks_http1_when_the_server_does_not_negotiate_http2() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            answers(io, seen, Duration::from_millis(5), None);
+            false
+        });
+
+        insert(&sender).await.unwrap();
+        // One connection so far, and it is the one that was opened to find
+        // out what the server speaks.
+        assert_eq!(seen.connects(), 1);
+        burst(&sender, 8).await;
+
+        assert_eq!(sender.stats().http2, Some(false));
+        assert_eq!(seen.requests(), 9);
+        // A connection per request in flight, as HTTP/1.1 needs.
+        assert!((2..=8).contains(&seen.connects()), "{}", seen.connects());
+        assert_eq!(seen.most_answering.load(Ordering::SeqCst), seen.connects());
+    }
+
+    #[tokio::test]
+    async fn prior_knowledge_speaks_http2_without_negotiating() {
+        let mut options = HttpClientOptions::remote();
+        options.http2_prior_knowledge = true;
+        let (sender, seen) = database(options, |_, io, seen| {
+            answers(io, seen, Duration::from_millis(5), None);
+            // Nothing negotiated: plain TCP.
+            false
+        });
+        assert_eq!(sender.stats().http2, Some(true));
+
+        burst(&sender, 16).await;
+
+        assert_eq!((seen.connects(), seen.requests()), (1, 16));
+    }
+
+    #[tokio::test]
+    async fn upstream_options_leave_the_protocol_to_each_connection() {
+        let (sender, seen) = database(HttpClientOptions::default(), |_, io, seen| {
+            answers(io, seen, Duration::from_millis(5), None);
+            false
+        });
+
+        burst(&sender, 4).await;
+
+        assert_eq!(sender.stats().http2, None);
+        assert_eq!((seen.connects(), seen.requests()), (4, 4));
+    }
+
+    /// `SETTINGS_MAX_CONCURRENT_STREAMS`: the requests over it wait on the
+    /// one connection, they do not open another.
+    #[tokio::test]
+    async fn the_servers_limit_on_concurrent_streams_is_respected() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            answers(io, seen, Duration::from_millis(20), Some(2));
+            true
+        });
+        // The first request finds out about the limit.
+        insert(&sender).await.unwrap();
+
+        burst(&sender, 12).await;
+
+        assert_eq!((seen.connects(), seen.requests()), (1, 13));
+        assert_eq!(seen.most_answering.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_the_server_refused_is_sent_again_even_if_it_writes() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            refuses_its_first_request(io, seen);
+            true
+        });
+
+        assert_eq!(insert(&sender).await.unwrap(), 0);
+
+        assert_eq!((seen.connects(), seen.requests()), (1, 2));
+        assert_eq!(sender.stats().retries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_request_is_an_error_of_its_own_when_retry_is_off() {
+        let mut options = negotiate();
+        options.retry = false;
+        let (sender, seen) = database(options, |_, io, seen| {
+            refuses_its_first_request(io, seen);
+            true
+        });
+
+        let err = insert(&sender).await.unwrap_err();
+
+        assert!(err.is_not_processed(), "{err}");
+        assert_eq!(seen.requests(), 1);
+        assert_eq!(sender.stats().retries, 0);
+    }
+
+    /// A request with a baton is otherwise never sent again: the server may
+    /// have run it, and changed the baton. Refused, it did neither.
+    #[tokio::test]
+    async fn a_refused_request_of_a_transaction_is_sent_again_with_its_baton() {
+        use crate::hrana::fake::autocommit;
+
+        // The connection answers `BEGIN`, refuses the next request, and
+        // answers it the second time.
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            tokio::spawn(async move {
+                let mut connection = h2::server::handshake(io).await.unwrap();
+                let mut nth = 0;
+                while let Some(Ok((request, mut respond))) = connection.accept().await {
+                    nth += 1;
+                    seen.requests.fetch_add(1, Ordering::SeqCst);
+                    if nth == 2 {
+                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                        continue;
+                    }
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let mut body = request.into_body();
+                        let mut received = Vec::new();
+                        while let Some(Ok(chunk)) = body.data().await {
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            received.extend_from_slice(&chunk);
+                        }
+                        let received: serde_json::Value =
+                            serde_json::from_slice(&received).unwrap();
+                        if nth == 3 && received["baton"] == "b1" {
+                            seen.answering.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let answer = pipeline(Some("b1"), [batch(), autocommit(false)]);
+                        let mut send = respond
+                            .send_response(http::Response::new(()), false)
+                            .unwrap();
+                        send.send_data(answer.to_string().into(), true).unwrap();
+                    });
+                }
+            });
+            true
+        });
+        let stream = stream(&sender);
+        Conn::execute(&stream, "BEGIN", Params::None).await.unwrap();
+
+        Conn::execute(&stream, "INSERT INTO t VALUES (1)", Params::None)
+            .await
+            .unwrap();
+
+        assert_eq!((seen.connects(), seen.requests()), (1, 3));
+        assert_eq!(sender.stats().retries, 1);
+        assert_eq!(
+            seen.answering.load(Ordering::SeqCst),
+            1,
+            "the retry carried the baton"
+        );
+    }
+
+    /// `GOAWAY` with a last stream id below the request's: the server says
+    /// it has not processed the request and will not.
+    #[tokio::test]
+    async fn a_request_beyond_a_goaway_is_sent_again_on_a_new_connection() {
+        let (sender, seen) = database(negotiate(), |nth, io, seen| {
+            if nth == 0 {
+                goes_away_after_a_request(io, seen, 0);
+            } else {
+                answers(io, seen, Duration::ZERO, None);
+            }
+            true
+        });
+
+        assert_eq!(insert(&sender).await.unwrap(), 0);
+
+        assert_eq!((seen.connects(), seen.requests()), (2, 2));
+        assert_eq!(sender.stats().retries, 1);
+    }
+
+    /// `GOAWAY` naming the request's stream as one the server took, and no
+    /// response: the statement may have run.
+    #[tokio::test]
+    async fn a_request_a_goaway_may_have_processed_is_not_sent_again_if_it_writes() {
+        let (sender, seen) = database(negotiate(), |_, io, seen| {
+            goes_away_after_a_request(io, seen, 1);
+            true
+        });
+
+        let err = insert(&sender).await.unwrap_err();
+
+        assert!(!err.is_not_processed(), "{err}");
+        assert_eq!((seen.connects(), seen.requests()), (1, 1));
+        assert_eq!(sender.stats().retries, 0);
+
+        // A statement that only reads is, as after any lost connection.
+        let select = Conn::execute(&stream(&sender), "SELECT 1", Params::None).await;
+        assert!(select.is_err());
+        assert_eq!(sender.stats().retries, 1);
+        assert_eq!(seen.requests(), 3);
+    }
+
+    /// The client was built to speak HTTP/2 on every connection. A server
+    /// that stops negotiating it must not be spoken HTTP/2 to.
+    #[tokio::test]
+    async fn the_protocol_is_decided_again_when_the_server_changes_its_mind() {
+        let mut options = negotiate();
+        options.pool_idle_timeout = Some(Duration::from_millis(20));
+        let (sender, seen) = database(options, |nth, io, seen| {
+            answers(io, seen, Duration::ZERO, None);
+            nth == 0
+        });
+        insert(&sender).await.unwrap();
+        assert_eq!(sender.stats().http2, Some(true));
+        // The connection is closed for being idle.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // The request that opens the second connection fails, without a
+        // byte of HTTP/2 sent to it.
+        let err = insert(&sender).await.unwrap_err();
+        assert!(err.to_string().contains("no longer negotiates HTTP/2"), "{err}");
+        assert_eq!(seen.requests(), 1);
+
+        insert(&sender).await.unwrap();
+        assert_eq!(sender.stats().http2, Some(false));
+        assert_eq!(seen.requests(), 2);
     }
 }

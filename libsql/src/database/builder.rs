@@ -809,6 +809,11 @@ cfg_remote! {
         /// of the proxy in front of it), so the client does not reuse a
         /// connection the other side has already closed.
         ///
+        /// Over HTTP/2 the one connection is closed when no request used it
+        /// for this long, and the next request opens it again, with a TLS
+        /// handshake: against a server that keeps idle connections for
+        /// longer, raising this saves handshakes after quiet times.
+        ///
         /// Default: 20 seconds.
         pub fn pool_idle_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
             self.inner.http.pool_idle_timeout = Some(timeout);
@@ -816,7 +821,9 @@ cfg_remote! {
         }
 
         /// How many idle connections to the server the HTTP client keeps.
-        /// `0` closes every connection after its request.
+        /// `0` closes every connection after its request. Over HTTP/2 there
+        /// is one connection, kept until
+        /// [`pool_idle_timeout`](Self::pool_idle_timeout) whatever this is.
         ///
         /// Default: as many as
         /// [`max_concurrent_requests`](Self::max_concurrent_requests).
@@ -846,13 +853,16 @@ cfg_remote! {
         /// statement, or keep the limit above the number of tasks that can
         /// do this at once.
         ///
-        /// The limit keeps a burst from opening one TCP connection per
-        /// request (HTTP/1 carries one request at a time per connection) and
-        /// from asking the server for more database connections than it
-        /// allows (128 by default on libsql-server, after which it answers
-        /// `429`). It is a limit on requests, not on TCP connections: while
-        /// its pool is cold, the HTTP client can open a few more connections
-        /// than this.
+        /// The limit keeps a burst from asking the server for more database
+        /// connections than it allows (128 by default on libsql-server,
+        /// after which it answers `429`) and, over HTTP/1.1, from opening
+        /// one TCP connection per request: HTTP/1.1 carries one request at
+        /// a time per connection. There it is a limit on requests, not on
+        /// TCP connections: while its pool is cold, the HTTP client can
+        /// open a few more connections than this. Over HTTP/2 (see
+        /// [`http2`](Self::http2)) all requests share one connection, and
+        /// the server's own limit on concurrent streams is respected too:
+        /// requests over it wait on that connection.
         ///
         /// Default: 16.
         pub fn max_concurrent_requests(mut self, max: usize) -> Builder<Remote> {
@@ -906,14 +916,100 @@ cfg_remote! {
         ///   stream, so nothing ran. The retry goes out 100 ms later;
         /// - the request, or its response, was lost on the way (the TCP
         ///   connection failed), and it is a statement outside a transaction
-        ///   that only reads.
+        ///   that only reads;
+        /// - an HTTP/2 server said that it did not process the request: it
+        ///   reset the request's stream with `REFUSED_STREAM`, or it is
+        ///   closing the connection with a `GOAWAY` that leaves the request
+        ///   out. Any statement, inside a transaction too. The retry goes on
+        ///   a new connection if the old one is closing.
         ///
         /// Never sent again: a statement that writes and may have reached the
-        /// server, and anything inside a transaction.
+        /// server, and anything else inside a transaction.
         ///
         /// Default: `true`.
         pub fn retry(mut self, retry: bool) -> Builder<Remote> {
             self.inner.http.retry = retry;
+            self
+        }
+
+        /// Whether to use HTTP/2 when the server offers it.
+        ///
+        /// Over HTTP/2 all the requests of the database share one TCP
+        /// connection, however many are in flight; over HTTP/1.1 each
+        /// request in flight needs a connection of its own, so a burst opens
+        /// up to [`max_concurrent_requests`](Self::max_concurrent_requests)
+        /// of them, each with its TLS handshake.
+        ///
+        /// The client offers HTTP/2 in the TLS handshake (ALPN) and uses
+        /// what the server picks: there is nothing to configure for a server
+        /// that only speaks HTTP/1.1, and nothing changes for it. Without
+        /// TLS (`http://`) there is no such negotiation and the client
+        /// speaks HTTP/1.1, unless
+        /// [`http2_prior_knowledge`](Self::http2_prior_knowledge) is set.
+        ///
+        /// What the server picked is decided on the first connection and
+        /// shown by `Database::stats().http2`. Should a later connection
+        /// pick differently, the request that opened it fails and the next
+        /// one decides again.
+        ///
+        /// With your own [`connector`](Self::connector), offering HTTP/2 is
+        /// up to it: the client follows what the connection it returns says
+        /// was negotiated (`Connected::negotiated_h2`).
+        ///
+        /// `false`: HTTP/1.1, as upstream.
+        ///
+        /// Default: `true`.
+        pub fn http2(mut self, http2: bool) -> Builder<Remote> {
+            self.inner.http.http2 = http2;
+            self
+        }
+
+        /// Speak HTTP/2 from the first byte, without negotiating it: for a
+        /// server known to accept that, also over plain TCP (`http://`,
+        /// "h2c with prior knowledge"). A server that does not will fail
+        /// every request. Goes before [`http2`](Self::http2).
+        ///
+        /// Default: `false`.
+        pub fn http2_prior_knowledge(mut self, prior_knowledge: bool) -> Builder<Remote> {
+            self.inner.http.http2_prior_knowledge = prior_knowledge;
+            self
+        }
+
+        /// How often to send an HTTP/2 `PING` on a connection with requests
+        /// in flight, to find out that it died (a NAT or a proxy dropped it
+        /// without a word) sooner than by a
+        /// [`request_timeout`](Self::request_timeout); `Duration::ZERO` for
+        /// no pings. If the answer does not arrive within
+        /// [`http2_keep_alive_timeout`](Self::http2_keep_alive_timeout) the
+        /// connection is closed, and its requests fail.
+        ///
+        /// Default: 30 seconds.
+        pub fn http2_keep_alive_interval(mut self, interval: std::time::Duration) -> Builder<Remote> {
+            self.inner.http.http2_keep_alive_interval = (!interval.is_zero()).then_some(interval);
+            self
+        }
+
+        /// How long to wait for the answer to an HTTP/2 `PING`.
+        ///
+        /// Default: 10 seconds.
+        pub fn http2_keep_alive_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
+            self.inner.http.http2_keep_alive_timeout = timeout;
+            self
+        }
+
+        /// Whether to send HTTP/2 `PING`s also while the connection has no
+        /// request in flight.
+        ///
+        /// Off, because an idle connection is closed after
+        /// [`pool_idle_timeout`](Self::pool_idle_timeout), 20 seconds by
+        /// default, before a ping would be due; and servers may take pings
+        /// with nothing in flight for abuse and close the connection.
+        /// Turn it on together with a `pool_idle_timeout` longer than the
+        /// ping interval, to keep one connection open through quiet times.
+        ///
+        /// Default: `false`.
+        pub fn http2_keep_alive_while_idle(mut self, while_idle: bool) -> Builder<Remote> {
+            self.inner.http.http2_keep_alive_while_idle = while_idle;
             self
         }
 
@@ -932,7 +1028,7 @@ cfg_remote! {
             let connector = if let Some(connector) = connector {
                 connector
             } else {
-                let https = super::connector()?;
+                let https = super::remote_connector(http.http2)?;
                 use tower::ServiceExt;
 
                 let svc = https
@@ -993,5 +1089,70 @@ cfg_replication_or_remote_or_sync! {
             self.version = Some(version);
             self
         }
+    }
+}
+
+#[cfg(all(test, feature = "remote"))]
+mod test {
+    use super::Builder;
+    use crate::hrana::hyper::Http2;
+    use std::time::Duration;
+
+    fn remote() -> Builder<super::Remote> {
+        Builder::new_remote("http://db".to_string(), String::new())
+    }
+
+    #[test]
+    fn a_remote_database_negotiates_http2_by_default() {
+        let http = remote().inner.http;
+
+        assert_eq!(http.http2_mode(), Http2::Negotiate);
+        assert_eq!(
+            http.http2_keep_alive_interval,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(http.http2_keep_alive_timeout, Duration::from_secs(10));
+        assert!(!http.http2_keep_alive_while_idle);
+        // The rest is as it was.
+        assert_eq!(http.max_concurrent_requests, Some(16));
+        assert_eq!(http.pool_idle_timeout, Some(Duration::from_secs(20)));
+        assert_eq!(http.request_timeout, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn the_http2_settings_reach_the_client() {
+        let http = remote().http2(false).inner.http;
+        assert_eq!(http.http2_mode(), Http2::Upstream);
+
+        // Prior knowledge goes before `http2`, in either order.
+        let http = remote().http2(false).http2_prior_knowledge(true).inner.http;
+        assert_eq!(http.http2_mode(), Http2::PriorKnowledge);
+        let http = remote().http2_prior_knowledge(true).http2(false).inner.http;
+        assert_eq!(http.http2_mode(), Http2::PriorKnowledge);
+
+        let http = remote()
+            .http2_keep_alive_interval(Duration::from_secs(5))
+            .http2_keep_alive_timeout(Duration::from_secs(2))
+            .http2_keep_alive_while_idle(true)
+            .inner
+            .http;
+        assert_eq!(http.http2_keep_alive_interval, Some(Duration::from_secs(5)));
+        assert_eq!(http.http2_keep_alive_timeout, Duration::from_secs(2));
+        assert!(http.http2_keep_alive_while_idle);
+
+        let http = remote()
+            .http2_keep_alive_interval(Duration::ZERO)
+            .inner
+            .http;
+        assert_eq!(http.http2_keep_alive_interval, None, "no pings");
+    }
+
+    /// The connector this crate builds offers HTTP/2 in the TLS handshake
+    /// only when asked to.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn the_tls_connector_is_built_with_and_without_http2() {
+        crate::database::remote_connector(true).unwrap();
+        crate::database::remote_connector(false).unwrap();
     }
 }

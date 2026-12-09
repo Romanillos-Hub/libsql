@@ -152,6 +152,12 @@ pub enum HranaError {
     /// stream the request was on is given up, and a transaction on it lost.
     #[error("no answer from the server after {0:?}")]
     RequestTimeout(std::time::Duration),
+    /// An HTTP/2 server refused the request before processing it: it reset
+    /// the request's stream with `REFUSED_STREAM`, or is closing the
+    /// connection (`GOAWAY`) and says it will not process this request.
+    /// Nothing of the request ran.
+    #[error("the server did not process the request: `{0}`")]
+    NotProcessed(String),
 }
 
 /// How the client tells what happened from an HTTP response whose status is
@@ -223,12 +229,13 @@ impl HranaError {
     /// opened its stream (it carried no baton).
     ///
     /// - The server was too busy to open the stream: nothing ran.
+    /// - An HTTP/2 server said it did not process the request: nothing ran.
     /// - The request or its response was lost on the way: its statements may
     ///   have run, so only if they are all `read_only`.
     /// - Anything else, a request that timed out included: never.
     pub(crate) fn can_retry(&self, read_only: bool) -> bool {
         match self {
-            HranaError::ServerBusy(_) => true,
+            HranaError::ServerBusy(_) | HranaError::NotProcessed(_) => true,
             HranaError::Http(_) => read_only,
             _ => false,
         }

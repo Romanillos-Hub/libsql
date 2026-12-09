@@ -38,7 +38,17 @@ pub struct RemoteStats {
     /// Requests sent a second time after the first try failed: see
     /// `Builder::retry`.
     pub retries: u64,
+    /// Whether the requests go over HTTP/2, where they share one TCP
+    /// connection (`Some(true)`), or over HTTP/1.1, where each request in
+    /// flight needs a connection of its own (`Some(false)`). `None` before
+    /// the first connection, when it is not known yet what the server
+    /// speaks, and with `Builder::http2(false)`, which leaves it to each
+    /// connection. See `Builder::http2`.
+    pub http2: Option<bool>,
 }
+
+const HTTP1: u8 = 1;
+const HTTP2: u8 = 2;
 
 #[derive(Debug, Default)]
 pub struct Shared {
@@ -47,6 +57,9 @@ pub struct Shared {
     retry: bool,
     /// How long a request may take.
     request_timeout: Option<Duration>,
+    /// Whether the client speaks HTTP/2: `UNKNOWN` until its first
+    /// connection, then `HTTP1` or `HTTP2`.
+    protocol: std::sync::atomic::AtomicU8,
     connects: AtomicU64,
     requests: AtomicU64,
     retries: AtomicU64,
@@ -95,6 +108,11 @@ impl Shared {
 
     pub(crate) fn request_timeout(&self) -> Option<Duration> {
         self.request_timeout
+    }
+
+    pub(crate) fn set_http2(&self, http2: bool) {
+        let protocol = if http2 { HTTP2 } else { HTTP1 };
+        self.protocol.store(protocol, Ordering::Relaxed);
     }
 
     pub(crate) fn count_connect(&self) {
@@ -155,6 +173,11 @@ impl Shared {
             connects: self.connects.load(Ordering::Relaxed),
             requests: self.requests.load(Ordering::Relaxed),
             retries: self.retries.load(Ordering::Relaxed),
+            http2: match self.protocol.load(Ordering::Relaxed) {
+                HTTP1 => Some(false),
+                HTTP2 => Some(true),
+                _ => None,
+            },
         }
     }
 }

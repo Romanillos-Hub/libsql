@@ -490,7 +490,7 @@ cfg_remote! {
         /// Open a remote based HTTP database using libsql's hrana protocol.
         #[deprecated = "Use the new `Builder` to construct `Database`"]
         pub fn open_remote(url: impl Into<String>, auth_token: impl Into<String>) -> Result<Self> {
-            let https = connector()?;
+            let https = remote_connector(true)?;
 
             Self::open_remote_with_connector_internal(url, auth_token, https, None)
         }
@@ -501,7 +501,7 @@ cfg_remote! {
             auth_token: impl Into<String>,
             version: impl Into<String>,
         ) -> Result<Self> {
-            let https = connector()?;
+            let https = remote_connector(true)?;
 
             Self::open_remote_with_connector_internal(url, auth_token, https, Some(version.into()))
         }
@@ -781,6 +781,34 @@ fn connector() -> Result<hyper_rustls::HttpsConnector<hyper::client::HttpConnect
         .https_or_http()
         .enable_http1()
         .wrap_connector(http))
+}
+
+/// The connector of a remote database: like [`connector`], and with
+/// `http2` it also offers HTTP/2 to the server in the TLS handshake (ALPN),
+/// before HTTP/1.1.
+#[cfg(all(feature = "tls", feature = "remote"))]
+fn remote_connector(
+    http2: bool,
+) -> Result<hyper_rustls::HttpsConnector<hyper::client::HttpConnector>> {
+    if !http2 {
+        return connector();
+    }
+    let mut http = hyper::client::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_nodelay(true);
+
+    Ok(hyper_rustls::HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(crate::Error::InvalidTlsConfiguration)?
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http))
+}
+
+#[cfg(all(not(feature = "tls"), feature = "remote"))]
+fn remote_connector(_http2: bool) -> Result<hyper::client::HttpConnector> {
+    connector()
 }
 
 #[cfg(any(

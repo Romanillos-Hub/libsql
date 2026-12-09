@@ -27,7 +27,8 @@ tokio = { version = "1.29.1", features = ["sync"], optional = true }
 tokio-util = { version = "0.7", features = ["io-util", "codec"], optional = true }
 parking_lot = { version = "0.12.1", optional = true }
 hyper = { version = "0.14", features = ["client", "http1", "http2", "stream", "runtime"], optional = true }
-hyper-rustls = { version = "0.25", features = ["webpki-roots"], optional = true }
+hyper-rustls = { version = "0.25", features = ["webpki-roots", "http2"], optional = true }
+h2 = { version = "0.3", optional = true }
 base64 = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", features = ["float_roundtrip"], optional = true }
@@ -61,6 +62,8 @@ criterion = { version = "0.5", features = ["html_reports", "async", "async_futur
 pprof = { version = "0.14.0", features = ["criterion", "flamegraph"] }
 tokio = { version = "1.29.1", features = ["full"] }
 tokio-test = "0.4"
+# For the in-memory servers of the HTTP/2 tests.
+hyper = { version = "0.14", features = ["server"] }
 tracing-subscriber = "0.3"
 tempfile = { version = "3.7.0" }
 rand = "0.8.5"
@@ -146,7 +149,7 @@ remote = [
   "dep:base64",
   "dep:tower",
   "dep:hyper",
-  "dep:hyper",
+  "dep:h2",
   "dep:http",
   "dep:tokio",
   "dep:futures",

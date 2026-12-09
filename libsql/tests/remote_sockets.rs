@@ -14,8 +14,9 @@
 //!     cargo test -p libsql-remote-pooled --test remote_sockets -- --ignored --nocapture
 //! ```
 //!
-//! `LIBSQL_TEST_URL` must be `http://`: the proxy passes bytes through, so
-//! the client would refuse a TLS certificate for another host.
+//! For the first test `LIBSQL_TEST_URL` must be `http://`: the proxy passes
+//! bytes through, so the client would refuse a TLS certificate for another
+//! host. The HTTP/2 test also takes `https://`: see it.
 //! `LIBSQL_TEST_AUTH_TOKEN` is optional. With `LIBSQL_TEST_METRICS_URL` (the
 //! server's admin API) the test also checks how many streams are open on the
 //! server; it then needs the server to itself.
@@ -378,4 +379,153 @@ where
         values.push(handle.await.unwrap().unwrap());
     }
     values
+}
+
+/// Over HTTP/2 the requests of a database share one TCP connection, however
+/// many are in flight.
+///
+/// Two ways, each skipped if `LIBSQL_TEST_URL` does not allow it:
+///
+/// - `https://` (or `libsql://`): the client offers HTTP/2 in the TLS
+///   handshake. If the server takes it, a burst must use one connection, by
+///   the client's own count: no proxy can sit in a TLS connection.
+/// - `http://`: nothing negotiates there, so the client is told to speak
+///   HTTP/2 from the first byte (`http2_prior_knowledge`), which
+///   libsql-server accepts. The connections are counted by the proxy.
+///
+/// ```sh
+/// LIBSQL_TEST_URL=https://... LIBSQL_TEST_AUTH_TOKEN=... \
+///     cargo test -p libsql-remote-pooled --test remote_sockets \
+///     remote_requests_share_one_connection_over_http2 -- --ignored --nocapture
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a libsql-server: see the top of this file"]
+async fn remote_requests_share_one_connection_over_http2() {
+    let Ok(url) = std::env::var("LIBSQL_TEST_URL") else {
+        eprintln!("LIBSQL_TEST_URL is not set: nothing tested");
+        return;
+    };
+    let token = std::env::var("LIBSQL_TEST_AUTH_TOKEN").unwrap_or_default();
+
+    if let Some(address) = url.strip_prefix("http://") {
+        let proxy = Proxy::start(address.trim_end_matches('/')).await;
+        let db = Builder::new_remote(proxy.url.clone(), token.clone())
+            .http2_prior_knowledge(true)
+            .build()
+            .await
+            .unwrap();
+        http2_workload(&db).await;
+        assert_eq!(proxy.connects(), 1, "TCP connections, by the proxy");
+        eprintln!("http2, prior knowledge: 1 TCP connection");
+    }
+
+    // As an application builds it: HTTP/2 if the server negotiates it.
+    let db = Builder::new_remote(url.clone(), token)
+        .build()
+        .await
+        .unwrap();
+    let conn = db.connect().unwrap();
+    conn.query("select 1", ()).await.unwrap();
+    match db.stats().unwrap().http2 {
+        Some(true) => {
+            http2_workload(&db).await;
+            eprintln!("http2, negotiated: 1 TCP connection");
+        }
+        negotiated => {
+            assert!(
+                !url.starts_with("https://") && !url.starts_with("libsql://"),
+                "the server did not negotiate HTTP/2 ({negotiated:?})"
+            );
+            eprintln!("http2 is not negotiated without TLS: skipped");
+        }
+    }
+}
+
+/// A burst on a cold pool, a transaction beside plain statements, a second
+/// burst: all on one connection, by the client's count.
+async fn http2_workload(db: &Database) {
+    const TASKS: i64 = 64;
+    // All in flight at once.
+    let burst = || async {
+        let mut values = Vec::new();
+        let statements = (0..TASKS).map(|i| async move {
+            let conn = db.connect()?;
+            let mut rows = conn.query("select ?1 + 1", [i]).await?;
+            rows.next().await?.unwrap().get::<i64>(0)
+        });
+        for value in join_in_place(statements).await {
+            values.push(value.unwrap());
+        }
+        values
+    };
+
+    assert_eq!(burst().await, (1..=TASKS).collect::<Vec<_>>());
+    let stats = db.stats().unwrap();
+    assert_eq!(stats.http2, Some(true), "{stats:?}");
+    assert_eq!(stats.connects, 1, "after a burst on a cold pool: {stats:?}");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("remote_sockets_h2_{nanos}");
+    let conn = db.connect().unwrap();
+    conn.execute(&format!("create table {table} (x integer)"), ())
+        .await
+        .unwrap();
+    let tx = conn.transaction().await.unwrap();
+    tx.execute(&format!("insert into {table} (x) values (1)"), ())
+        .await
+        .unwrap();
+    assert_eq!(count(&conn, &table).await.unwrap(), 0);
+    assert_eq!(count(&tx, &table).await.unwrap(), 1);
+    // Rows left unread, and streamed rows dropped early: over HTTP/2 that
+    // gives up a stream of the connection, not the connection.
+    tx.query(&format!("select x from {table}"), ())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut rows = conn
+        .query_stream("select 1 union select 2", ())
+        .await
+        .unwrap();
+    rows.next().await.unwrap().unwrap();
+    drop(rows);
+    settle().await;
+    assert_eq!(count(&conn, &table).await.unwrap(), 1);
+    conn.execute(&format!("drop table {table}"), ())
+        .await
+        .unwrap();
+
+    assert_eq!(burst().await, (1..=TASKS).collect::<Vec<_>>());
+    let stats = db.stats().unwrap();
+    assert_eq!(stats.connects, 1, "{stats:?}");
+    assert_eq!((stats.in_flight, stats.retries), (0, 0), "{stats:?}");
+}
+
+/// Runs the futures at the same time in the caller's task, and returns
+/// their values in order.
+async fn join_in_place<F: std::future::Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.map(|future| (Box::pin(future), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, value) in futures.iter_mut() {
+            if value.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(ready) => *value = Some(ready),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    futures
+        .into_iter()
+        .map(|(_, value)| value.unwrap())
+        .collect()
 }

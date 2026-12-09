@@ -561,8 +561,10 @@ where
     ///
     /// The first request of a stream is sent a second time if the first try
     /// fails in a way that cannot have run its statements: see
-    /// [`HranaError::can_retry`]. A request with a baton is never sent again:
+    /// [`HranaError::can_retry`]. A request with a baton is not sent again:
     /// the server may have run it, and it has changed the baton if it did.
+    /// Unless an HTTP/2 server said that it did not process the request
+    /// ([`HranaError::NotProcessed`]): then the baton is as it was.
     async fn http(&mut self, url: Arc<str>, body: String) -> Result<T::Stream> {
         let opens_stream = self.baton.borrow().is_none();
         let Some(shared) = self.shared.clone() else {
@@ -583,9 +585,9 @@ where
             match &result {
                 Err(e)
                     if !retried
-                        && opens_stream
                         && shared.retry()
-                        && e.can_retry(self.read_only) =>
+                        && (matches!(e, HranaError::NotProcessed(_))
+                            || (opens_stream && e.can_retry(self.read_only))) =>
                 {
                     tracing::debug!("sending the request again after: {e}");
                     retried = true;

@@ -158,6 +158,18 @@ impl Error {
         false
     }
 
+    /// An HTTP/2 server refused the request before processing it
+    /// (`REFUSED_STREAM`, or a `GOAWAY` that leaves the request out), so
+    /// nothing of the statement ran. Only remote connections return it,
+    /// after one retry unless `Builder::retry(false)`.
+    pub fn is_not_processed(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::NotProcessed(_)) = self.hrana() {
+            return true;
+        }
+        false
+    }
+
     #[cfg(feature = "hrana")]
     fn hrana(&self) -> Option<&crate::hrana::HranaError> {
         match self {

@@ -18,7 +18,7 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::StmtResultRows;
+use super::{BufferedRows, HranaRows, StmtResultRows};
 
 pub type ByteStream = Box<dyn Stream<Item = std::io::Result<Bytes>> + Send + Sync + Unpin>;
 
@@ -211,6 +211,14 @@ impl Conn for HttpConnection<HttpSender> {
         })
     }
 
+    async fn query(&self, sql: &str, params: Params) -> crate::Result<Rows> {
+        self.current_stream().query(sql, params).await
+    }
+
+    async fn query_stream(&self, sql: &str, params: Params) -> crate::Result<Rows> {
+        self.current_stream().query_stream(sql, params).await
+    }
+
     async fn transaction(
         &self,
         tx_behavior: crate::TransactionBehavior,
@@ -349,6 +357,37 @@ impl Tx for HttpTransaction<HttpSender> {
     }
 }
 
+impl<T: HttpSend> HranaStream<T> {
+    /// The first statement of `sql` with `params` bound, if it runs outside a
+    /// transaction: this stream is in autocommit and the statement does not
+    /// begin one. Otherwise the statement belongs on this stream, and the
+    /// params are given back.
+    fn outside_transaction(
+        &self,
+        sql: &str,
+        params: Params,
+    ) -> crate::Result<std::result::Result<Stmt, Params>> {
+        use crate::parser::StmtKind;
+
+        let Some(parsed) = crate::parser::Statement::parse(sql).next() else {
+            return Err(crate::Error::Misuse(
+                "no SQL statement provided".to_string(),
+            ));
+        };
+        let parsed = parsed?;
+        let begins = matches!(
+            parsed.kind,
+            StmtKind::TxnBegin | StmtKind::TxnBeginReadOnly
+        );
+        if !self.is_autocommit() || begins {
+            return Ok(Err(params));
+        }
+        let mut stmt = Stmt::new(parsed.stmt, true);
+        bind_params(params, &mut stmt);
+        Ok(Ok(stmt))
+    }
+}
+
 #[async_trait::async_trait]
 impl Conn for HranaStream<HttpSender> {
     async fn execute(&self, sql: &str, params: Params) -> crate::Result<u64> {
@@ -443,6 +482,37 @@ impl Conn for HranaStream<HttpSender> {
         })
     }
 
+    async fn query(&self, sql: &str, params: Params) -> crate::Result<Rows> {
+        match self.outside_transaction(sql, params)? {
+            // One request on a stream of its own, with no `describe` first:
+            // the columns come with the rows.
+            Ok(stmt) => {
+                let result = self
+                    .execute_inner(stmt, true)
+                    .await
+                    .map_err(|e| crate::Error::Hrana(e.into()))?;
+                Ok(Rows::new(BufferedRows::new(result)))
+            }
+            Err(params) => {
+                let stmt = Conn::prepare(self, sql).await?;
+                stmt.query(params).await
+            }
+        }
+    }
+
+    async fn query_stream(&self, sql: &str, params: Params) -> crate::Result<Rows> {
+        match self.outside_transaction(sql, params)? {
+            Ok(stmt) => {
+                let rows = HranaRows::open_on_own_stream(self, stmt)
+                    .await
+                    .map_err(|e| crate::Error::Hrana(e.into()))?;
+                Ok(Rows::new(rows))
+            }
+            // The transaction's stream already gives the rows one by one.
+            Err(params) => Conn::query(self, sql, params).await,
+        }
+    }
+
     async fn transaction(
         &self,
         _tx_behavior: crate::TransactionBehavior,
@@ -478,5 +548,53 @@ impl Conn for HranaStream<HttpSender> {
 
     async fn reset(&self) {
         self.reset().await;
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::hrana::fake::{autocommit, batch, pipeline, FakeSender};
+    use crate::hrana::proto::{Batch, Stmt};
+    use crate::hrana::stream::HranaStream;
+    use crate::params::Params;
+
+    fn stream(sender: &FakeSender) -> HranaStream<FakeSender> {
+        HranaStream::open(
+            sender.clone(),
+            "http://db/v3/pipeline".into(),
+            "http://db/v3/cursor".into(),
+            "".into(),
+        )
+    }
+
+    fn outside_transaction(stream: &HranaStream<FakeSender>, sql: &str) -> bool {
+        stream
+            .outside_transaction(sql, Params::None)
+            .unwrap()
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn a_query_runs_outside_a_transaction_unless_it_begins_or_is_in_one() {
+        let sender = FakeSender::default();
+        sender.respond(pipeline(Some("b1"), [batch(), autocommit(false)]));
+        let stream = stream(&sender);
+
+        assert!(outside_transaction(&stream, "SELECT 1"));
+        assert!(outside_transaction(
+            &stream,
+            "INSERT INTO t VALUES (1) RETURNING x"
+        ));
+        assert!(!outside_transaction(&stream, "BEGIN"));
+        assert!(!outside_transaction(&stream, "BEGIN IMMEDIATE"));
+        assert!(stream.outside_transaction("", Params::None).is_err());
+
+        // After `BEGIN` as a statement, everything belongs to its stream.
+        stream
+            .batch_inner(Batch::single(Stmt::new("BEGIN", false)), false)
+            .await
+            .unwrap();
+        assert!(!outside_transaction(&stream, "SELECT 1"));
+        assert!(!outside_transaction(&stream, "COMMIT"));
     }
 }

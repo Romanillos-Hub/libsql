@@ -32,6 +32,18 @@ pub(crate) trait Conn {
 
     async fn prepare(&self, sql: &str) -> Result<Statement>;
 
+    async fn query(&self, sql: &str, params: Params) -> Result<Rows> {
+        let stmt = self.prepare(sql).await?;
+
+        stmt.query(params).await
+    }
+
+    /// Like `query`, for connections that can tell reading the rows as they
+    /// are asked for from having them all at once.
+    async fn query_stream(&self, sql: &str, params: Params) -> Result<Rows> {
+        self.query(sql, params).await
+    }
+
     async fn transaction(&self, tx_behavior: TransactionBehavior) -> Result<Transaction>;
 
     fn interrupt(&self) -> Result<()>;
@@ -190,10 +202,47 @@ impl Connection {
     /// ```
     /// For more info on how to pass params check [`IntoParams`]'s docs and on how to
     /// extract values out of the rows check the [`Rows`] docs.
+    ///
+    /// # Remote connections
+    ///
+    /// Outside a transaction the query is one HTTP request, and all its rows
+    /// are in memory when this returns. The request opens a stream on the
+    /// server, runs the statement and closes the stream, so nothing is left
+    /// there to expire or to close, and it does not matter whether the rows
+    /// are read to the end. For a result too large to hold in memory use
+    /// [`Connection::query_stream`].
+    ///
+    /// Inside a transaction the rows are read from the server as they are
+    /// asked for, on the transaction's stream.
     pub async fn query(&self, sql: &str, params: impl IntoParams) -> Result<Rows> {
-        let stmt = self.prepare(sql).await?;
+        tracing::trace!("querying `{}`", sql);
+        self.conn.query(sql, params.into_params()?).await
+    }
 
-        stmt.query(params).await
+    /// Execute a query whose rows are read from the server as they are asked
+    /// for, instead of all at once: for results that may not fit in memory.
+    ///
+    /// Only remote connections outside a transaction tell it from
+    /// [`Connection::query`]. There it costs a stream on the server for as
+    /// long as the rows are being read, and a second, small request to close
+    /// that stream, sent in the background when the last row was read or the
+    /// [`Rows`] are dropped. Read the rows to the end if you can: dropping
+    /// them earlier also closes the HTTP connection the response is on.
+    ///
+    /// # Example
+    ///
+    /// ```rust,no_run
+    /// # async fn run(conn: &libsql::Connection) -> libsql::Result<()> {
+    /// let mut rows = conn.query_stream("SELECT payload FROM events", ()).await?;
+    /// while let Some(row) = rows.next().await? {
+    ///     // one row in memory at a time
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn query_stream(&self, sql: &str, params: impl IntoParams) -> Result<Rows> {
+        tracing::trace!("querying, with streamed rows, `{}`", sql);
+        self.conn.query_stream(sql, params.into_params()?).await
     }
 
     /// Prepares a cached statement.

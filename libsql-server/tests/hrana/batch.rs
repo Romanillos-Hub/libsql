@@ -407,7 +407,7 @@ fn test_simulate_vector_index_load_from_dump() {
 }
 
 #[test]
-fn server_restart_query_execute_invalid_baton() {
+fn server_restart_query_execute() {
     server_restart(|notify, db| async move {
         let conn = db.connect().unwrap();
 
@@ -416,8 +416,29 @@ fn server_restart_query_execute_invalid_baton() {
         notify.notify_waiters();
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
+        // A query outside a transaction leaves no stream on the connection
+        // for the restart to invalidate.
+        conn.execute("select 1;", ()).await.unwrap();
+
+        Ok(())
+    });
+}
+
+#[test]
+fn server_restart_begin_execute_invalid_baton() {
+    server_restart(|notify, db| async move {
+        let conn = db.connect().unwrap();
+
+        conn.execute("begin;", ()).await.unwrap();
+
+        notify.notify_waiters();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
         let err = conn.execute("select 1;", ()).await.unwrap_err();
         assert_snapshot!(err);
+
+        // The connection opens a new stream for the next statement.
+        conn.execute("select 1;", ()).await.unwrap();
 
         Ok(())
     });
@@ -510,9 +531,20 @@ fn server_timeout() {
 
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
 
+        // A query outside a transaction leaves no stream to expire.
+        conn.execute("select 1;", ()).await.unwrap();
+
+        // `BEGIN` as a statement keeps the connection's stream open.
+        conn.execute("begin;", ()).await.unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+
         let err = conn.execute("select 1;", ()).await.unwrap_err();
 
         assert_snapshot!(err);
+
+        // The connection opens a new stream for the next statement.
+        conn.execute("select 1;", ()).await.unwrap();
 
         let conn = db.connect().unwrap();
         conn.execute("select 1;", ()).await.unwrap();

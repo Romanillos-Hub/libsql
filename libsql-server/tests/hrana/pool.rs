@@ -113,13 +113,17 @@ fn assert_open_streams(expected: usize) {
 /// libsql-server expires a stream that no request used for 10 seconds.
 const LONGER_THAN_STREAM_EXPIRY: Duration = Duration::from_secs(11);
 
-/// The rows of `t`, with the response read to its end: only then can the HTTP
-/// client reuse the connection.
+/// The rows of `t`. It stops at the first row of the answer, which outside a
+/// transaction costs nothing: the rows arrived whole.
 async fn count(conn: &Connection) -> libsql::Result<i64> {
     let mut rows = conn.query("select count(*) from t", ()).await?;
-    let count = rows.next().await?.unwrap().get(0)?;
-    while rows.next().await?.is_some() {}
-    Ok(count)
+    rows.next().await?.unwrap().get(0)
+}
+
+/// Lets the requests that the client sends in the background, to close a
+/// stream it is done with, reach the server.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
 #[test]
@@ -134,11 +138,15 @@ fn connections_of_a_database_share_tcp_connections() {
         conn.execute("create table t(x integer)", ()).await?;
         assert_eq!(connector.connects(), 1);
 
+        // A connection per operation, as an application would take them.
         for i in 0..8 {
             let conn = db.connect()?;
             conn.execute("insert into t(x) values (?)", [i]).await?;
+            assert_eq!(count(&conn).await?, i + 1);
+            let stmt = conn.prepare("select x from t where x = ?").await?;
+            let mut rows = stmt.query([i]).await?;
+            assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, i);
         }
-        assert_eq!(count(&conn).await?, 8);
         assert_eq!(
             connector.connects(),
             1,
@@ -241,6 +249,8 @@ fn a_server_restart_loses_open_transactions_only() {
         let conn = db.connect()?;
         conn.execute("create table t(x integer)", ()).await?;
         conn.execute("insert into t(x) values (1)", ()).await?;
+        assert_eq!(count(&conn).await?, 1);
+        let prepared = conn.prepare("select max(x) from t").await?;
 
         // An explicit transaction, and one begun as a statement.
         let tx = conn.transaction().await?;
@@ -267,11 +277,16 @@ fn a_server_restart_loses_open_transactions_only() {
         assert!(err.is_invalid_baton(), "{err}");
         sticky.execute("insert into t(x) values (4)", ()).await?;
 
+        // A connection outside a transaction had nothing on the server to
+        // lose: its statements just work.
         assert_eq!(
             count(&conn).await?,
             2,
             "the rows committed before and after"
         );
+        conn.execute("insert into t(x) values (5)", ()).await?;
+        let mut rows = prepared.query(()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 5);
 
         Ok(())
     });
@@ -330,6 +345,311 @@ fn reset_closes_the_stream_on_the_server() {
             CONNECTIONS as i64,
             "closing the first streams rolled their work back"
         );
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn statements_outside_a_transaction_leave_no_stream() {
+    let mut sim = sim();
+    // Streams left open, as `query` left one per connection, would use up
+    // the server's connections within a few statements.
+    sim.host("primary", || server_with_connections(2));
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        for i in 0..50 {
+            let conn = db.connect()?;
+            conn.execute("insert into t(x) values (?)", [i]).await?;
+            assert_eq!(count(&conn).await?, i + 1);
+
+            let stmt = conn.prepare("select x from t where x = ?").await?;
+            let mut rows = stmt.query([i]).await?;
+            assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, i);
+
+            let mut rows = conn
+                .query("update t set x = x where x = ? returning x", [i])
+                .await?;
+            assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, i);
+
+            conn.execute_batch("select 1; select 2").await?;
+            conn.execute_transactional_batch("update t set x = x; select 1")
+                .await?;
+
+            assert_open_streams(0);
+        }
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn an_idle_connection_keeps_working() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = open(&connector).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        assert_eq!(count(&conn).await?, 0);
+
+        // Before, the `query` above left a stream that the server expired
+        // meanwhile, and every statement after the pause failed.
+        tokio::time::sleep(LONGER_THAN_STREAM_EXPIRY).await;
+
+        assert_eq!(count(&conn).await?, 0);
+        conn.execute("insert into t(x) values (1)", ()).await?;
+        let stmt = conn.prepare("select x from t").await?;
+        tokio::time::sleep(LONGER_THAN_STREAM_EXPIRY).await;
+        let mut rows = stmt.query(()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+
+        assert_eq!(connector.connects(), 1, "on the TCP connection it had");
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn transactions_run_beside_plain_statements() {
+    let mut sim = sim();
+    sim.host("primary", || server_with_connections(3));
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        let tx = conn.transaction().await?;
+        tx.execute("insert into t(x) values (1)", ()).await?;
+        assert_open_streams(1);
+
+        // Plain statements on the same connection, and on another, do not
+        // touch the transaction's stream, nor see what it has not committed.
+        let other = db.connect()?;
+        for conn in [&conn, &other] {
+            for _ in 0..10 {
+                assert_eq!(count(conn).await?, 0);
+            }
+        }
+        let mut rows = tx.query("select count(*) from t", ()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+        while rows.next().await?.is_some() {}
+        assert_open_streams(1);
+
+        // A second transaction beside the first one.
+        let reader = other
+            .transaction_with_behavior(libsql::TransactionBehavior::ReadOnly)
+            .await?;
+        assert_eq!(count(&reader).await?, 0);
+        assert_open_streams(2);
+        reader.commit().await?;
+
+        tx.commit().await?;
+        assert_open_streams(0);
+        assert_eq!(count(&conn).await?, 1);
+        assert_eq!(count(&other).await?, 1);
+
+        // A transaction that is dropped is rolled back, and its stream closed.
+        let tx = conn.transaction().await?;
+        tx.execute("insert into t(x) values (2)", ()).await?;
+        drop(tx);
+        settle().await;
+        assert_open_streams(0);
+        assert_eq!(count(&conn).await?, 1);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn clones_of_a_connection_run_statements_at_the_same_time() {
+    const TASKS: i64 = 16;
+
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = open(&connector).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        conn.execute("insert into t(x) values (0)", ()).await?;
+        assert_eq!(connector.connects(), 1);
+
+        let tasks = (0..TASKS).map(|i| {
+            let conn = conn.clone();
+            async move {
+                let mut rows = conn.query("select ?1 + count(*) from t", [i]).await?;
+                let value: i64 = rows.next().await?.unwrap().get(0)?;
+                libsql::Result::Ok(value)
+            }
+        });
+        let values = futures::future::try_join_all(tasks).await?;
+
+        assert_eq!(values, (1..=TASKS).collect::<Vec<_>>());
+        // HTTP/1 carries one request at a time per TCP connection, so this is
+        // how many statements were in flight at once. Before, the statements
+        // of a connection waited for each other on its one stream.
+        assert_eq!(connector.connects(), TASKS as usize);
+        assert_open_streams(0);
+
+        // The TCP connections stay with the client: the next burst opens none.
+        let tasks = (0..TASKS).map(|_| {
+            let conn = conn.clone();
+            async move { conn.execute("update t set x = x + 1", ()).await }
+        });
+        futures::future::try_join_all(tasks).await?;
+        assert_eq!(connector.connects(), TASKS as usize);
+        let mut rows = conn.query("select x from t", ()).await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, TASKS);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn a_connection_counts_the_changes_of_its_own_statements() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(id integer primary key, x integer)", ())
+            .await?;
+
+        // Each statement runs on a stream of its own; the connection keeps
+        // the counters.
+        assert_eq!(conn.execute("insert into t(x) values (1)", ()).await?, 1);
+        assert_eq!(conn.last_insert_rowid(), 1);
+        assert_eq!(conn.changes(), 1);
+
+        let other = db.connect()?;
+        other
+            .execute("insert into t(x) values (2), (3), (4)", ())
+            .await?;
+        assert_eq!(other.last_insert_rowid(), 4);
+        assert_eq!(other.changes(), 3);
+        // Another connection's statements do not show.
+        assert_eq!(conn.last_insert_rowid(), 1);
+        assert_eq!(conn.changes(), 1);
+
+        let mut rows = conn
+            .query("insert into t(x) values (5) returning id", ())
+            .await?;
+        assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 5);
+        assert_eq!(conn.last_insert_rowid(), 5);
+
+        assert_eq!(conn.execute("update t set x = 0", ()).await?, 5);
+        assert_eq!(conn.changes(), 5);
+        assert_eq!(conn.total_changes(), 7);
+        assert!(conn.is_autocommit());
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn streamed_rows_hold_a_stream_only_while_they_are_read() {
+    const ROWS: i64 = 500;
+
+    let mut sim = sim();
+    sim.host("primary", || server_with_connections(2));
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        conn.execute(
+            "insert into t(x) select value from generate_series(1, ?)",
+            [ROWS],
+        )
+        .await?;
+
+        for _ in 0..5 {
+            // Read to the end.
+            let mut rows = conn.query_stream("select x from t order by x", ()).await?;
+            assert_eq!(rows.column_name(0), Some("x"));
+            let mut sum = 0;
+            while let Some(row) = rows.next().await? {
+                sum += row.get::<i64>(0)?;
+                // Other statements do not wait for the rows.
+                if sum == 1 {
+                    assert_open_streams(1);
+                    assert_eq!(count(&conn).await?, ROWS);
+                }
+            }
+            assert_eq!(sum, ROWS * (ROWS + 1) / 2);
+            settle().await;
+            assert_open_streams(0);
+
+            // Dropped after the first row.
+            let mut rows = conn.query_stream("select x from t order by x", ()).await?;
+            assert_eq!(rows.next().await?.unwrap().get::<i64>(0)?, 1);
+            drop(rows);
+            settle().await;
+            assert_open_streams(0);
+        }
+
+        // A statement that fails leaves nothing either.
+        assert!(conn.query_stream("select nope from t", ()).await.is_err());
+        settle().await;
+        assert_open_streams(0);
+
+        // In a transaction the rows come from the transaction's stream.
+        let tx = conn.transaction().await?;
+        tx.execute("delete from t where x > 2", ()).await?;
+        let mut rows = tx.query_stream("select x from t order by x", ()).await?;
+        let mut seen = Vec::new();
+        while let Some(row) = rows.next().await? {
+            seen.push(row.get::<i64>(0)?);
+        }
+        assert_eq!(seen, [1, 2]);
+        assert_open_streams(1);
+        tx.rollback().await?;
+        assert_eq!(count(&conn).await?, ROWS);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn statements_work_again_after_a_network_partition() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = open(&connector).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        conn.execute("insert into t(x) values (1)", ()).await?;
+
+        turmoil::partition("client", "primary");
+        let lost = tokio::time::timeout(Duration::from_secs(5), count(&conn)).await;
+        assert!(lost.is_err(), "no answer through the partition");
+
+        turmoil::repair("client", "primary");
+        // Nothing of the connection is stuck on the request that got no
+        // answer: no stream, and the HTTP client opens a new TCP connection.
+        assert_eq!(count(&conn).await?, 1);
+        conn.execute("insert into t(x) values (2)", ()).await?;
+        assert_eq!(count(&conn).await?, 2);
+        assert_eq!(connector.connects(), 2);
 
         Ok(())
     });

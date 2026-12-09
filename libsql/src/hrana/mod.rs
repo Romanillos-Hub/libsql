@@ -182,6 +182,7 @@ where
         sql: String,
         want_rows: bool,
     ) -> crate::Result<Self> {
+        // Outside a transaction this is a request on a stream of its own.
         let desc = stream.describe(&sql).await?;
 
         let cols: Vec<_> = desc.cols.into_iter().map(|col| col.name).collect();
@@ -248,16 +249,48 @@ where
     T: HttpSend + Send + Sync + 'static,
     <T as HttpSend>::Stream: Send + Sync + 'static,
 {
+    /// Outside a transaction the statement runs on a stream of its own, in
+    /// one request, and the rows arrive whole in the response. Inside one
+    /// they are read from the transaction's stream as they are asked for.
     pub async fn query(&self, params: &Params) -> crate::Result<super::Rows> {
-        let rows = self.query_raw(params).await?;
-        Ok(super::Rows::new(rows))
+        if self.close_stream {
+            let mut stmt = self.inner.clone();
+            bind_params(params.clone(), &mut stmt);
+            let result = self.stream.execute_inner(stmt, true).await?;
+            Ok(super::Rows::new(BufferedRows::new(result)))
+        } else {
+            let rows = self.query_raw(params).await?;
+            Ok(super::Rows::new(rows))
+        }
     }
 }
 
 pub struct HranaRows<S, T: HttpSend> {
     cursor_step: OwnedCursorStep<S>,
     column_types: Option<Vec<ValueType>>,
+    /// The stream whose counters (`changes`) the rows update.
     stream: HranaStream<T>,
+    /// The stream opened only to read these rows, if there is one. It is
+    /// dropped, and with that closed on the server, at the last row or when
+    /// the rows are dropped.
+    own_stream: Option<HranaStream<T>>,
+}
+
+impl<T> HranaRows<T::Stream, T>
+where
+    T: HttpSend + Send + Sync + 'static,
+{
+    /// Runs `stmt` on a new stream and reads its rows from the server as they
+    /// are asked for. The new stream is closed when the rows end or are
+    /// dropped; the counters of `stream` are the ones updated.
+    pub(crate) async fn open_on_own_stream(stream: &HranaStream<T>, stmt: Stmt) -> Result<Self> {
+        let own_stream = stream.sibling();
+        // If this fails, dropping `own_stream` closes what was opened.
+        let cursor = own_stream.cursor(Batch::single(stmt)).await?;
+        let mut rows = Self::from_cursor(cursor, stream.clone()).await?;
+        rows.own_stream = Some(own_stream);
+        Ok(rows)
+    }
 }
 
 impl<S, T> HranaRows<S, T>
@@ -271,6 +304,7 @@ where
             cursor_step,
             column_types: None,
             stream,
+            own_stream: None,
         })
     }
 
@@ -283,6 +317,8 @@ where
                     .inner
                     .affected_row_count
                     .store(self.cursor_step.affected_rows().into(), Ordering::SeqCst);
+                // The response is read to its end: close the stream now.
+                self.own_stream.take();
                 return Ok(None);
             }
         };
@@ -297,18 +333,7 @@ where
     }
 
     fn init_column_types(&mut self, row: &Row) {
-        self.column_types = Some(
-            row.inner
-                .iter()
-                .map(|value| match value {
-                    proto::Value::Null | proto::Value::None => ValueType::Null,
-                    proto::Value::Integer { value: _ } => ValueType::Integer,
-                    proto::Value::Float { value: _ } => ValueType::Real,
-                    proto::Value::Text { value: _ } => ValueType::Text,
-                    proto::Value::Blob { value: _ } => ValueType::Blob,
-                })
-                .collect(),
-        );
+        self.column_types = Some(row.inner.iter().map(value_type).collect());
     }
 
     pub fn column_count(&self) -> i32 {
@@ -471,6 +496,78 @@ pub(crate) fn unwrap_err(batch_res: &BatchResult) -> crate::Result<()> {
         .unwrap_or(Ok(()))
 }
 
+/// The rows of a statement that arrived whole in its response.
+///
+/// Like [`HranaRows`], the type of a column is the type of its value in the
+/// first row, known once a row was fetched.
+struct BufferedRows {
+    cols: Arc<[Col]>,
+    rows: VecDeque<libsql_hrana::proto::Row>,
+    column_types: Option<Vec<ValueType>>,
+}
+
+impl BufferedRows {
+    pub(crate) fn new(stmt: StmtResult) -> Self {
+        Self {
+            rows: stmt.rows.into(),
+            cols: stmt.cols.into(),
+            column_types: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl RowsInner for BufferedRows {
+    async fn next(&mut self) -> crate::Result<Option<super::Row>> {
+        let Some(row) = self.rows.pop_front() else {
+            return Ok(None);
+        };
+        if self.column_types.is_none() {
+            self.column_types = Some(row.values.iter().map(value_type).collect());
+        }
+        let row = Row::new(self.cols.clone(), row.values);
+
+        Ok(Some(super::Row {
+            inner: Box::new(row),
+        }))
+    }
+}
+
+impl ColumnsInner for BufferedRows {
+    fn column_count(&self) -> i32 {
+        self.cols.len() as i32
+    }
+
+    fn column_name(&self, idx: i32) -> Option<&str> {
+        self.cols
+            .get(idx as usize)
+            .and_then(|c| c.name.as_ref())
+            .map(|s| s.as_str())
+    }
+
+    fn column_type(&self, idx: i32) -> crate::Result<ValueType> {
+        match &self.column_types {
+            Some(types) => types
+                .get(idx as usize)
+                .copied()
+                .ok_or(crate::Error::ColumnNotFound(idx)),
+            None => Err(crate::Error::Hrana(Box::new(HranaError::CursorError(
+                CursorResponseError::NoRowsFetched,
+            )))),
+        }
+    }
+}
+
+fn value_type(value: &proto::Value) -> ValueType {
+    match value {
+        proto::Value::Null | proto::Value::None => ValueType::Null,
+        proto::Value::Integer { value: _ } => ValueType::Integer,
+        proto::Value::Float { value: _ } => ValueType::Real,
+        proto::Value::Text { value: _ } => ValueType::Text,
+        proto::Value::Blob { value: _ } => ValueType::Blob,
+    }
+}
+
 struct StmtResultRows {
     cols: Arc<[Col]>,
     rows: VecDeque<libsql_hrana::proto::Row>,
@@ -522,7 +619,116 @@ impl ColumnsInner for StmtResultRows {
 
 #[cfg(test)]
 mod test {
-    use super::HranaError;
+    use super::fake::{batch, close, cursor, describe, pipeline, FakeSender};
+    use super::stream::HranaStream;
+    use super::{HranaError, HranaRows, Statement};
+    use crate::params::Params;
+    use crate::{Value, ValueType};
+    use libsql_hrana::proto::Stmt;
+
+    fn stream(sender: &FakeSender) -> HranaStream<FakeSender> {
+        HranaStream::open(
+            sender.clone(),
+            "http://db/v3/pipeline".into(),
+            "http://db/v3/cursor".into(),
+            "".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_prepared_query_outside_a_transaction_gets_its_rows_in_one_request() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(None, [describe(), close()]))
+            .respond(pipeline(None, [batch(), close()]));
+        let stmt = Statement::new(stream(&sender), "SELECT 1 AS x".to_string(), true)
+            .await
+            .unwrap();
+
+        let mut rows = stmt.query(&Params::None).await.unwrap();
+
+        assert_eq!(rows.column_count(), 1);
+        assert_eq!(rows.column_name(0), Some("x"));
+        // As with rows read from a cursor, the type is that of the value in
+        // the first row.
+        assert!(rows.column_type(0).is_err());
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get_value(0).unwrap(), Value::Integer(1));
+        assert!(matches!(rows.column_type(0), Ok(ValueType::Integer)));
+        assert!(rows.next().await.unwrap().is_none());
+
+        let requests = sender.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].baton(), None);
+        assert_eq!(requests[1].kinds(), ["batch", "close"]);
+        assert!(!requests[1].is_cursor());
+    }
+
+    #[tokio::test]
+    async fn streamed_rows_close_their_stream_at_the_last_row() {
+        let sender = FakeSender::default();
+        sender.respond(cursor(Some("c1"), 2));
+        let stream = stream(&sender);
+
+        let mut rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true))
+            .await
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+        assert!(rows.next().await.unwrap().is_some());
+        assert_eq!(sender.requests().len(), 1, "still open while rows are read");
+
+        assert!(rows.next().await.unwrap().is_none());
+
+        let requests = sender.requests();
+        assert!(requests[0].is_cursor());
+        assert_eq!(requests[0].baton(), None);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].baton(), Some("c1"));
+        assert_eq!(requests[1].kinds(), ["close"]);
+        assert!(requests[1].background);
+        // Once: nothing more when the rows are dropped.
+        drop(rows);
+        assert_eq!(sender.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn streamed_rows_close_their_stream_when_dropped_early() {
+        let sender = FakeSender::default();
+        sender.respond(cursor(Some("c1"), 2));
+        let stream = stream(&sender);
+
+        let mut rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true))
+            .await
+            .unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+        drop(rows);
+
+        let requests = sender.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].baton(), Some("c1"));
+        assert_eq!(requests[1].kinds(), ["close"]);
+    }
+
+    #[tokio::test]
+    async fn streamed_rows_leave_the_connection_stream_alone() {
+        let sender = FakeSender::default();
+        sender
+            .respond(cursor(Some("c1"), 1))
+            .respond(pipeline(None, [batch(), close()]));
+        let stream = stream(&sender);
+
+        let _rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true))
+            .await
+            .unwrap();
+        // While the rows are open, another statement does not use (or wait
+        // for) their stream.
+        stream
+            .execute_inner(Stmt::new("SELECT 1", false), true)
+            .await
+            .unwrap();
+
+        assert_eq!(sender.requests()[1].baton(), None);
+    }
 
     #[test]
     fn an_expired_stream_has_its_own_error() {

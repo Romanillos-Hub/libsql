@@ -140,10 +140,44 @@ pub(crate) fn stmt_result(affected_row_count: u64, last_insert_rowid: Option<i64
 }
 
 pub(crate) fn batch() -> Value {
+    batch_of(stmt_result(0, None))
+}
+
+pub(crate) fn batch_of(stmt_result: Value) -> Value {
     json!({
         "type": "batch",
-        "result": {"step_results": [stmt_result(0, None)], "step_errors": [null]},
+        "result": {"step_results": [stmt_result], "step_errors": [null]},
     })
+}
+
+pub(crate) fn describe() -> Value {
+    json!({
+        "type": "describe",
+        "result": {
+            "params": [],
+            "cols": [{"name": "x", "decltype": null}],
+            "is_explain": false,
+            "is_readonly": true,
+        },
+    })
+}
+
+/// The body of a cursor response with `rows` rows of one integer column `x`.
+pub(crate) fn cursor(baton: Option<&str>, rows: i64) -> String {
+    let mut lines = vec![
+        json!({"baton": baton, "base_url": null}),
+        json!({"type": "step_begin", "step": 0, "cols": [{"name": "x"}]}),
+    ];
+    for i in 1..=rows {
+        lines.push(json!({"type": "row", "row": [{"type": "integer", "value": i.to_string()}]}));
+    }
+    lines.push(json!({"type": "step_end", "affected_row_count": 0, "last_inserted_rowid": null}));
+    let mut body = String::new();
+    for line in lines {
+        body.push_str(&line.to_string());
+        body.push('\n');
+    }
+    body
 }
 
 pub(crate) fn execute() -> Value {

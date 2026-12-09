@@ -56,28 +56,59 @@ where
         auth_token: Arc<str>,
     ) -> Self {
         tracing::trace!("opening stream");
-        let state = Arc::new(StreamState {
-            is_autocommit: AtomicBool::new(true),
-            transaction: AtomicBool::new(false),
-            lost: AtomicBool::new(false),
-        });
+        let origin = Origin {
+            client,
+            pipeline_url,
+            cursor_url,
+            auth_token,
+        };
+        let state = Arc::new(StreamState::default());
         HranaStream {
             inner: Arc::new(Inner {
                 affected_row_count: AtomicU64::new(0),
                 total_changes: AtomicU64::new(0),
                 last_insert_rowid: AtomicI64::new(0),
                 state: state.clone(),
-                stream: Mutex::new(RawStream {
-                    client,
-                    pipeline_url,
-                    cursor_url,
-                    auth_token,
-                    sql_id_generator: RefCell::new(0),
-                    baton: RefCell::new(None),
-                    state,
-                }),
+                stream: Mutex::new(RawStream::new(&origin, state)),
+                origin,
             }),
         }
+    }
+
+    /// A new stream to the same database. Nothing is sent until it is used.
+    pub(super) fn sibling(&self) -> Self {
+        let origin = &self.inner.origin;
+        Self::open(
+            origin.client.clone(),
+            origin.pipeline_url.clone(),
+            origin.cursor_url.clone(),
+            origin.auth_token.clone(),
+        )
+    }
+
+    /// A stream for one HTTP request that ends with `close`: the server opens
+    /// the stream, runs the request and closes the stream, and keeps nothing.
+    ///
+    /// That is how statements outside a transaction run. Such a statement
+    /// needs no state from the one before it, so there is no stream to keep
+    /// alive, to find expired after 10 idle seconds, to lose in a server
+    /// restart or to close afterwards, and statements sent through clones of
+    /// one connection do not wait for each other.
+    fn one_shot(&self) -> Result<RawStream<T>> {
+        // Not for what is left of a transaction that the server lost.
+        if self.inner.state.lost.load(Ordering::SeqCst) {
+            return Err(transaction_lost());
+        }
+        Ok(RawStream::new(
+            &self.inner.origin,
+            Arc::new(StreamState::default()),
+        ))
+    }
+
+    /// Whether a request that closes the stream can have a stream of its own:
+    /// it can outside a transaction, where this stream holds nothing for it.
+    fn runs_one_shot(&self, close_stream: bool) -> bool {
+        close_stream && self.is_autocommit()
     }
 
     /// Marks the stream as carrying a transaction opened with
@@ -142,8 +173,18 @@ where
         batch: Batch,
         close_stream: bool,
     ) -> Result<BatchResult> {
-        let mut client = self.inner.stream.lock().await;
-        let (resp, get_autocommit) = if close_stream {
+        let (resp, get_autocommit) = if self.runs_one_shot(close_stream) {
+            tracing::trace!("send Hrana SQL batch (on a stream of its own)");
+            let [resp, _] = self
+                .one_shot()?
+                .send_requests([
+                    StreamRequest::Batch(BatchStreamReq { batch }),
+                    StreamRequest::Close(CloseStreamReq {}),
+                ])
+                .await?;
+            (resp, None)
+        } else if close_stream {
+            let mut client = self.inner.stream.lock().await;
             tracing::trace!("send Hrana SQL batch (with closing the stream)");
             let [resp, get_autocommit, _] = client
                 .send_requests([
@@ -153,8 +194,9 @@ where
                 ])
                 .await?;
             client.reset();
-            (resp, get_autocommit)
+            (resp, Some(get_autocommit))
         } else {
+            let mut client = self.inner.stream.lock().await;
             tracing::trace!("send Hrana SQL batch (leave the stream open)");
             let [resp, get_autocommit] = client
                 .send_requests([
@@ -162,17 +204,18 @@ where
                     StreamRequest::GetAutocommit(GetAutocommitStreamReq {}),
                 ])
                 .await?;
-            (resp, get_autocommit)
+            (resp, Some(get_autocommit))
         };
-        drop(client);
         match get_autocommit {
-            StreamResponse::GetAutocommit(r) => {
+            // A stream of its own was closed: this one is as it was.
+            None => {}
+            Some(StreamResponse::GetAutocommit(r)) => {
                 self.inner
                     .state
                     .is_autocommit
                     .store(r.is_autocommit, Ordering::SeqCst);
             }
-            other => unexpected!(other),
+            Some(other) => unexpected!(other),
         };
         match resp {
             StreamResponse::Batch(resp) => {
@@ -228,8 +271,11 @@ where
     }
 
     pub async fn describe<D: SqlDescriptor>(&self, descriptor: &D) -> Result<DescribeResult> {
-        let mut client = self.inner.stream.lock().await;
-        let req = match descriptor.sql_description() {
+        let description = descriptor.sql_description();
+        // SQL stored on the server belongs to this stream; SQL text can be
+        // described on any stream.
+        let one_shot = matches!(description, SqlDescription::Sql(_)) && self.runs_one_shot(true);
+        let req = match description {
             SqlDescription::Sql(sql) => DescribeStreamReq {
                 sql: Some(sql),
                 sql_id: None,
@@ -241,7 +287,19 @@ where
                 replication_index: None,
             },
         };
-        let resp = client.send(StreamRequest::Describe(req)).await?;
+        let resp = if one_shot {
+            let [resp, _] = self
+                .one_shot()?
+                .send_requests([
+                    StreamRequest::Describe(req),
+                    StreamRequest::Close(CloseStreamReq {}),
+                ])
+                .await?;
+            resp
+        } else {
+            let mut client = self.inner.stream.lock().await;
+            client.send(StreamRequest::Describe(req)).await?
+        };
         match resp {
             StreamResponse::Describe(resp) => Ok(resp.result),
             other => unexpected!(other),
@@ -313,6 +371,17 @@ where
     last_insert_rowid: AtomicI64,
     state: Arc<StreamState>,
     stream: Mutex<RawStream<T>>,
+    origin: Origin<T>,
+}
+
+/// Where a stream's requests go: what it takes to open another stream to the
+/// same database.
+#[derive(Debug)]
+struct Origin<T> {
+    client: T,
+    pipeline_url: Arc<str>,
+    cursor_url: Arc<str>,
+    auth_token: Arc<str>,
 }
 
 /// What a stream's handle and its [`RawStream`] both need to see.
@@ -323,6 +392,22 @@ struct StreamState {
     transaction: AtomicBool,
     /// The server lost the stream while it carried such a transaction.
     lost: AtomicBool,
+}
+
+impl Default for StreamState {
+    fn default() -> Self {
+        StreamState {
+            is_autocommit: AtomicBool::new(true),
+            transaction: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+        }
+    }
+}
+
+fn transaction_lost() -> HranaError {
+    HranaError::StreamClosed(
+        "the server lost the transaction's stream, and rolled the transaction back".to_string(),
+    )
 }
 
 #[derive(Debug)]
@@ -343,6 +428,18 @@ impl<T> RawStream<T>
 where
     T: HttpSend,
 {
+    fn new(origin: &Origin<T>, state: Arc<StreamState>) -> Self {
+        RawStream {
+            client: origin.client.clone(),
+            pipeline_url: origin.pipeline_url.clone(),
+            cursor_url: origin.cursor_url.clone(),
+            auth_token: origin.auth_token.clone(),
+            sql_id_generator: RefCell::new(0),
+            baton: RefCell::new(None),
+            state,
+        }
+    }
+
     async fn send(&mut self, req: StreamRequest) -> Result<StreamResponse> {
         let [resp] = self.send_requests([req]).await?;
         Ok(resp)
@@ -495,10 +592,7 @@ where
     /// Fails if the stream carried a transaction and the server lost it.
     fn check_not_lost(&self) -> Result<()> {
         if self.state.lost.load(Ordering::SeqCst) {
-            return Err(HranaError::StreamClosed(
-                "the server lost the transaction's stream, and rolled the transaction back"
-                    .to_string(),
-            ));
+            return Err(transaction_lost());
         }
         Ok(())
     }
@@ -648,7 +742,8 @@ pub enum SqlDescription {
 mod test {
     use super::HranaStream;
     use crate::hrana::fake::{
-        autocommit, batch, close, execute, invalid_baton, pipeline, stream_expired, FakeSender,
+        autocommit, batch, batch_of, close, describe, execute, invalid_baton, pipeline,
+        stmt_result, stream_expired, FakeSender,
     };
     use crate::hrana::proto::{Batch, Stmt};
     use crate::hrana::transaction::HttpTransaction;
@@ -675,7 +770,7 @@ mod test {
             sender
                 .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
                 .fail(lost())
-                .respond(pipeline(None, [batch(), autocommit(true), close()]));
+                .respond(pipeline(None, [batch(), close()]));
             let stream = stream(&sender);
 
             // `BEGIN` as a statement keeps the stream open.
@@ -718,6 +813,9 @@ mod test {
             // and commit, outside the transaction.
             let err = tx.stream().execute_inner(insert(), false).await.unwrap_err();
             assert!(matches!(err, HranaError::StreamClosed(_)), "{err}");
+            // Nor on a stream of its own.
+            let err = tx.stream().execute_inner(insert(), true).await.unwrap_err();
+            assert!(matches!(err, HranaError::StreamClosed(_)), "{err}");
             // Not `Ok`, as it was for a stream without a baton: nothing was
             // committed.
             let err = tx.commit().await.unwrap_err();
@@ -730,12 +828,91 @@ mod test {
     }
 
     #[tokio::test]
+    async fn a_statement_outside_a_transaction_has_a_stream_of_its_own() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(None, [batch_of(stmt_result(3, Some(7))), close()]))
+            .respond(pipeline(None, [batch_of(stmt_result(2, None)), close()]));
+        let stream = stream(&sender);
+
+        stream.batch_inner(one("INSERT"), true).await.unwrap();
+        // The connection's counters are the ones updated.
+        assert_eq!(stream.affected_row_count(), 3);
+        assert_eq!(stream.last_insert_rowid(), 7);
+
+        stream.batch_inner(one("UPDATE"), true).await.unwrap();
+        assert_eq!(stream.affected_row_count(), 2);
+        assert_eq!(stream.last_insert_rowid(), 7);
+        assert_eq!(stream.total_changes(), 5);
+        assert!(stream.is_autocommit());
+
+        // Each one opens a stream and closes it in the same request, so
+        // nothing is left on the server and nothing more is sent.
+        let requests = sender.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert_eq!(request.baton(), None);
+            assert_eq!(request.kinds(), ["batch", "close"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn statements_of_a_transaction_stay_on_its_stream() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [batch(), autocommit(false)]))
+            .respond(pipeline(None, [batch(), autocommit(true), close()]));
+        let stream = stream(&sender);
+
+        stream.batch_inner(one("BEGIN"), false).await.unwrap();
+        stream.batch_inner(one("INSERT"), false).await.unwrap();
+        stream.batch_inner(one("COMMIT"), true).await.unwrap();
+
+        assert!(stream.is_autocommit());
+        let requests = sender.requests();
+        assert_eq!(requests[1].baton(), Some("b1"));
+        assert_eq!(requests[2].baton(), Some("b2"));
+        assert_eq!(requests[2].kinds(), ["batch", "get_autocommit", "close"]);
+    }
+
+    #[tokio::test]
+    async fn describing_outside_a_transaction_leaves_no_stream() {
+        let sender = FakeSender::default();
+        sender.respond(pipeline(None, [describe(), close()]));
+        let stream = stream(&sender);
+
+        let described = stream.describe(&"SELECT 1 AS x".to_string()).await.unwrap();
+
+        assert_eq!(described.cols[0].name, "x");
+        let requests = sender.requests();
+        assert_eq!(requests[0].baton(), None);
+        assert_eq!(requests[0].kinds(), ["describe", "close"]);
+    }
+
+    #[tokio::test]
+    async fn describing_inside_a_transaction_uses_its_stream() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [describe()]));
+        let stream = stream(&sender);
+        stream.batch_inner(one("BEGIN"), false).await.unwrap();
+
+        stream.describe(&"SELECT 1 AS x".to_string()).await.unwrap();
+
+        let requests = sender.requests();
+        assert_eq!(requests[1].baton(), Some("b1"));
+        assert_eq!(requests[1].kinds(), ["describe"]);
+    }
+
+    #[tokio::test]
     async fn reset_closes_the_stream_on_the_server() {
         let sender = FakeSender::default();
         sender
             .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
             .respond(pipeline(None, [close()]))
-            .respond(pipeline(None, [batch(), autocommit(true), close()]));
+            .respond(pipeline(None, [batch(), close()]));
         let stream = stream(&sender);
         stream.batch_inner(one("BEGIN"), false).await.unwrap();
 
@@ -766,7 +943,7 @@ mod test {
         sender
             .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
             .fail(HranaError::Http("connection reset".to_string()))
-            .respond(pipeline(None, [batch(), autocommit(true), close()]));
+            .respond(pipeline(None, [batch(), close()]));
         let stream = stream(&sender);
         stream.batch_inner(one("BEGIN"), false).await.unwrap();
 

@@ -67,6 +67,54 @@ pub enum Error {
     ReservedBytesNotSupported,
 }
 
+impl Error {
+    /// The server expired the Hrana stream the statement was sent on, because
+    /// nothing used the stream for too long (about 10 seconds on
+    /// libsql-server). Only remote connections return it.
+    ///
+    /// A transaction that was open on the stream has been rolled back: run it
+    /// again from its start. A connection that got this error works again on
+    /// its next statement.
+    pub fn is_stream_expired(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::StreamExpired(_)) = self.hrana() {
+            return true;
+        }
+        false
+    }
+
+    /// The server does not know the Hrana stream the statement was sent on,
+    /// for example because the server restarted. Only remote connections
+    /// return it. What [`Error::is_stream_expired`] says about transactions
+    /// and connections applies here too.
+    pub fn is_invalid_baton(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::InvalidBaton(_)) = self.hrana() {
+            return true;
+        }
+        false
+    }
+
+    /// The transaction this statement belongs to is gone: its stream expired
+    /// or the server lost it, now or on an earlier statement. Nothing of the
+    /// transaction was committed; run it again from its start.
+    pub fn is_transaction_lost(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::StreamClosed(_)) = self.hrana() {
+            return true;
+        }
+        self.is_stream_expired() || self.is_invalid_baton()
+    }
+
+    #[cfg(feature = "hrana")]
+    fn hrana(&self) -> Option<&crate::hrana::HranaError> {
+        match self {
+            Error::Hrana(e) => e.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(feature = "hrana")]
 impl From<crate::hrana::HranaError> for Error {
     fn from(e: crate::hrana::HranaError) -> Self {

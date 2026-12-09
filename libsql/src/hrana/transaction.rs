@@ -28,6 +28,9 @@ where
             TransactionBehavior::Exclusive => "BEGIN EXCLUSIVE",
             TransactionBehavior::ReadOnly => "BEGIN READONLY",
         };
+        // From here on the stream is the transaction: if the server loses it,
+        // it must not be replaced by a new one.
+        stream.mark_transaction();
         stream
             .execute_inner(Stmt::new(begin_stmt, false), false)
             .await?;

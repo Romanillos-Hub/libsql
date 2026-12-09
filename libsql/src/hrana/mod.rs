@@ -7,6 +7,8 @@ cfg_remote! {
 }
 
 mod cursor;
+#[cfg(test)]
+pub(crate) mod fake;
 mod stream;
 pub mod transaction;
 
@@ -96,6 +98,55 @@ pub enum HranaError {
     Http(String),
     #[error("api error: `{0}`")]
     Api(String),
+    /// The server expired the stream because no request used it for too long
+    /// (about 10 seconds on libsql-server). A transaction on it was rolled
+    /// back.
+    #[error("stream expired: `{0}`")]
+    StreamExpired(String),
+    /// The server does not know the stream's baton: it restarted, the request
+    /// reached another server, or an earlier response was lost. A transaction
+    /// on the stream is gone.
+    #[error("invalid baton: `{0}`")]
+    InvalidBaton(String),
+}
+
+impl HranaError {
+    /// The error for an HTTP response whose status is not `200 OK`.
+    /// `status` is how the status is shown, e.g. `400 Bad Request`.
+    pub(crate) fn from_response(code: u16, status: impl std::fmt::Display, body: &str) -> Self {
+        let text = format!("status={}, body={}", status, body);
+        if code != 400 {
+            return HranaError::Api(text);
+        }
+        // libsql-server answers `{"message": "...", "code": "STREAM_EXPIRED"}`
+        // for an expired stream, and the protocol error as plain text for a
+        // baton it cannot use.
+        let stream_expired = serde_json::from_str::<proto::Error>(body)
+            .map(|e| e.code == "STREAM_EXPIRED")
+            .unwrap_or(false);
+        if stream_expired {
+            HranaError::StreamExpired(text)
+        } else if [
+            "Received an invalid baton",
+            "Received a baton that has already been used",
+            "Stream for this baton was closed",
+        ]
+        .contains(&body.trim())
+        {
+            HranaError::InvalidBaton(text)
+        } else {
+            HranaError::Api(text)
+        }
+    }
+
+    /// The server no longer has the stream the request was sent on, so the
+    /// stream's baton is of no more use.
+    pub(crate) fn is_stream_lost(&self) -> bool {
+        matches!(
+            self,
+            HranaError::StreamExpired(_) | HranaError::InvalidBaton(_)
+        )
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -466,5 +517,47 @@ impl ColumnsInner for StmtResultRows {
             .and_then(|r| r.decltype.as_ref())
             .ok_or(crate::Error::InvalidColumnType)
             .and_then(|v| v.parse().map_err(|_| crate::Error::InvalidColumnType))
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::HranaError;
+
+    #[test]
+    fn an_expired_stream_has_its_own_error() {
+        let body = r#"{"message":"The stream has expired due to inactivity","code":"STREAM_EXPIRED"}"#;
+        let err = HranaError::from_response(400, "400 Bad Request", body);
+        assert!(matches!(err, HranaError::StreamExpired(_)), "{err}");
+        assert!(err.is_stream_lost());
+        // The text keeps the server's code, for callers that look for it.
+        assert!(err.to_string().contains("STREAM_EXPIRED"));
+    }
+
+    #[test]
+    fn a_baton_the_server_cannot_use_has_its_own_error() {
+        for body in [
+            "Received an invalid baton",
+            "Received a baton that has already been used",
+            "Stream for this baton was closed",
+        ] {
+            let err = HranaError::from_response(400, "400 Bad Request", body);
+            assert!(matches!(err, HranaError::InvalidBaton(_)), "{err}");
+            assert!(err.is_stream_lost());
+        }
+    }
+
+    #[test]
+    fn other_responses_stay_api_errors() {
+        for (code, status, body) in [
+            (400, "400 Bad Request", "SQL string could not be parsed"),
+            (400, "400 Bad Request", r#"{"message":"no such table","code":"SQLITE_ERROR"}"#),
+            (500, "500 Internal Server Error", "Received an invalid baton"),
+        ] {
+            let err = HranaError::from_response(code, status, body);
+            assert!(matches!(err, HranaError::Api(_)), "{err}");
+            assert!(!err.is_stream_lost());
+            assert_eq!(err.to_string(), format!("api error: `status={status}, body={body}`"));
+        }
     }
 }

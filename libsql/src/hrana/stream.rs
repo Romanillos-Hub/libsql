@@ -56,12 +56,17 @@ where
         auth_token: Arc<str>,
     ) -> Self {
         tracing::trace!("opening stream");
+        let state = Arc::new(StreamState {
+            is_autocommit: AtomicBool::new(true),
+            transaction: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+        });
         HranaStream {
             inner: Arc::new(Inner {
                 affected_row_count: AtomicU64::new(0),
                 total_changes: AtomicU64::new(0),
                 last_insert_rowid: AtomicI64::new(0),
-                is_autocommit: AtomicBool::new(true),
+                state: state.clone(),
                 stream: Mutex::new(RawStream {
                     client,
                     pipeline_url,
@@ -69,21 +74,32 @@ where
                     auth_token,
                     sql_id_generator: RefCell::new(0),
                     baton: RefCell::new(None),
+                    state,
                 }),
             }),
         }
+    }
+
+    /// Marks the stream as carrying a transaction opened with
+    /// `Connection::transaction`. If the server then loses the stream, every
+    /// later request on it fails instead of opening a new stream, where the
+    /// rest of the transaction's statements would run and commit one by one.
+    pub(super) fn mark_transaction(&self) {
+        self.inner.state.transaction.store(true, Ordering::SeqCst);
     }
 
     /// Executes a final request and immediately closes current stream - all in one request
     /// Returns true if request was finalized correctly, false if stream was already closed.
     pub(super) async fn finalize(&mut self, req: StreamRequest) -> Result<bool> {
         let mut client = self.inner.stream.lock().await;
+        client.check_not_lost()?;
         if client.baton.borrow().is_none() {
             tracing::trace!("baton not found - skipping finalize for {:?}", req);
             return Ok(false);
         }
         let (resp, is_autocommit) = client.finalize(req).await?;
         self.inner
+            .state
             .is_autocommit
             .store(is_autocommit, Ordering::SeqCst);
         let (affected_row_count, last_insert_rowid) = if let StreamResponse::Execute(resp) = resp {
@@ -152,6 +168,7 @@ where
         match get_autocommit {
             StreamResponse::GetAutocommit(r) => {
                 self.inner
+                    .state
                     .is_autocommit
                     .store(r.is_autocommit, Ordering::SeqCst);
             }
@@ -276,7 +293,7 @@ where
     }
 
     pub fn is_autocommit(&self) -> bool {
-        self.inner.is_autocommit.load(Ordering::SeqCst)
+        self.inner.state.is_autocommit.load(Ordering::SeqCst)
     }
 
     pub async fn reset(&self) {
@@ -292,8 +309,18 @@ where
     pub affected_row_count: AtomicU64,
     total_changes: AtomicU64,
     last_insert_rowid: AtomicI64,
-    is_autocommit: AtomicBool,
+    state: Arc<StreamState>,
     stream: Mutex<RawStream<T>>,
+}
+
+/// What a stream's handle and its [`RawStream`] both need to see.
+#[derive(Debug)]
+struct StreamState {
+    is_autocommit: AtomicBool,
+    /// The stream carries a transaction opened with `Connection::transaction`.
+    transaction: AtomicBool,
+    /// The server lost the stream while it carried such a transaction.
+    lost: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -307,6 +334,7 @@ where
     cursor_url: Arc<str>,
     auth_token: Arc<str>,
     sql_id_generator: RefCell<SqlId>,
+    state: Arc<StreamState>,
 }
 
 impl<T> RawStream<T>
@@ -319,6 +347,7 @@ where
     }
 
     pub async fn open_cursor(&mut self, batch: Batch) -> Result<Cursor<T::Stream>> {
+        self.check_not_lost()?;
         let msg = CursorReq {
             baton: self.baton.borrow().clone(),
             batch,
@@ -327,7 +356,8 @@ where
         let stream = self
             .client
             .http_send(self.cursor_url.clone(), self.auth_token.clone(), body)
-            .await?;
+            .await
+            .inspect_err(|e| self.on_error(e))?;
         let (cursor, mut response) = Cursor::open(stream).await?;
         if let Some(base_url) = response.base_url.take() {
             self.pipeline_url = Arc::from(format!("{base_url}/v3/pipeline"));
@@ -350,6 +380,7 @@ where
         &mut self,
         requests: [StreamRequest; N],
     ) -> Result<[StreamResponse; N]> {
+        self.check_not_lost()?;
         tracing::trace!(
             "client stream sending {} requests with baton `{}`: {:?}",
             N,
@@ -364,7 +395,8 @@ where
         let body = self
             .client
             .http_send(self.pipeline_url.clone(), self.auth_token.clone(), body)
-            .await?;
+            .await
+            .inspect_err(|e| self.on_error(e))?;
         let body = stream_to_bytes(body).await?;
         let mut response: PipelineRespBody = serde_json::from_slice(&body)?;
         if let Some(base_url) = response.base_url.take() {
@@ -433,6 +465,35 @@ where
             tracing::trace!("closing client stream (baton: `{}`)", baton);
         }
         *self.sql_id_generator.borrow_mut() = 0;
+    }
+
+    /// Fails if the stream carried a transaction and the server lost it.
+    fn check_not_lost(&self) -> Result<()> {
+        if self.state.lost.load(Ordering::SeqCst) {
+            return Err(HranaError::StreamClosed(
+                "the server lost the transaction's stream, and rolled the transaction back"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// When the server answers that it no longer has the stream, forgets the
+    /// baton: it would only get the same answer again, for ever
+    /// (tursodatabase/libsql#985). The next request then opens a new stream,
+    /// unless this one carried a transaction: the transaction is gone, and
+    /// its remaining statements must not run outside it.
+    fn on_error(&self, error: &HranaError) {
+        if !error.is_stream_lost() {
+            return;
+        }
+        tracing::debug!("the server lost the client stream: {error}");
+        self.reset();
+        if self.state.transaction.load(Ordering::SeqCst) {
+            self.state.lost.store(true, Ordering::SeqCst);
+        } else {
+            self.state.is_autocommit.store(true, Ordering::SeqCst);
+        }
     }
 
     fn next_sql_id(&mut self) -> SqlId {
@@ -556,4 +617,108 @@ pub enum SqlDescription {
     /// Key identifier of a SQL statement cached by the server. Key is valid only in
     /// the scope of current transaction/prepared statement, which sent a store SQL request.
     SqlId(SqlId),
+}
+
+#[cfg(test)]
+mod test {
+    use super::HranaStream;
+    use crate::hrana::fake::{
+        autocommit, batch, close, execute, invalid_baton, pipeline, stream_expired, FakeSender,
+    };
+    use crate::hrana::proto::{Batch, Stmt};
+    use crate::hrana::transaction::HttpTransaction;
+    use crate::hrana::HranaError;
+    use crate::TransactionBehavior;
+
+    fn stream(sender: &FakeSender) -> HranaStream<FakeSender> {
+        HranaStream::open(
+            sender.clone(),
+            "http://db/v3/pipeline".into(),
+            "http://db/v3/cursor".into(),
+            "".into(),
+        )
+    }
+
+    fn one(sql: &str) -> Batch {
+        Batch::single(Stmt::new(sql, false))
+    }
+
+    #[tokio::test]
+    async fn a_connection_stream_forgets_a_baton_the_server_lost() {
+        for lost in [stream_expired, invalid_baton] {
+            let sender = FakeSender::default();
+            sender
+                .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+                .fail(lost())
+                .respond(pipeline(None, [batch(), autocommit(true), close()]));
+            let stream = stream(&sender);
+
+            // `BEGIN` as a statement keeps the stream open.
+            stream.batch_inner(one("BEGIN"), false).await.unwrap();
+            assert!(!stream.is_autocommit());
+
+            let err = stream.batch_inner(one("INSERT"), false).await.unwrap_err();
+            assert!(err.is_stream_lost(), "{err}");
+            // The transaction is gone with the stream.
+            assert!(stream.is_autocommit());
+
+            // Before, the stream kept the baton and failed for ever.
+            stream.batch_inner(one("SELECT 1"), true).await.unwrap();
+
+            let batons: Vec<_> = sender
+                .requests()
+                .iter()
+                .map(|r| r.baton().map(str::to_string))
+                .collect();
+            assert_eq!(batons, [None, Some("b1".to_string()), None]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_transaction_is_not_carried_on_in_a_new_stream() {
+        for lost in [stream_expired, invalid_baton] {
+            let sender = FakeSender::default();
+            sender
+                .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+                .fail(lost());
+            let mut tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+                .await
+                .unwrap();
+
+            let insert = || Stmt::new("INSERT", false);
+            let err = tx.stream().execute_inner(insert(), false).await.unwrap_err();
+            assert!(err.is_stream_lost(), "{err}");
+
+            // No request goes out: on a new stream the statement would run,
+            // and commit, outside the transaction.
+            let err = tx.stream().execute_inner(insert(), false).await.unwrap_err();
+            assert!(matches!(err, HranaError::StreamClosed(_)), "{err}");
+            // Not `Ok`, as it was for a stream without a baton: nothing was
+            // committed.
+            let err = tx.commit().await.unwrap_err();
+            assert!(matches!(err, HranaError::StreamClosed(_)), "{err}");
+            let err = tx.rollback().await.unwrap_err();
+            assert!(matches!(err, HranaError::StreamClosed(_)), "{err}");
+
+            assert_eq!(sender.requests().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_transaction_commits_and_closes_its_stream_in_one_request() {
+        let sender = FakeSender::default();
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(None, [execute(), autocommit(true), close()]));
+        let mut tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+
+        tx.commit().await.unwrap();
+
+        let requests = sender.requests();
+        assert_eq!(requests.len(), 2, "nothing left to close in the background");
+        assert_eq!(requests[1].baton(), Some("b1"));
+        assert_eq!(requests[1].kinds(), ["execute", "get_autocommit", "close"]);
+    }
 }

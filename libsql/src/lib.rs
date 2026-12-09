@@ -174,6 +174,10 @@ pub mod de;
 
 pub use value::{Value, ValueRef, ValueType};
 
+cfg_remote! {
+    pub use hrana::shared::RemoteStats;
+}
+
 cfg_hrana! {
     mod hrana;
 }

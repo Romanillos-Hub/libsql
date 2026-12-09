@@ -9,6 +9,7 @@ cfg_remote! {
 mod cursor;
 #[cfg(test)]
 pub(crate) mod fake;
+pub(crate) mod shared;
 mod stream;
 pub mod transaction;
 
@@ -46,6 +47,13 @@ pub trait HttpSend: Clone {
 
     /// Schedule sending a HTTP post request without waiting for the completion.
     fn oneshot(self, url: Arc<str>, auth: Arc<str>, body: String);
+
+    /// The limit on requests in flight, the retry rule and the counters that
+    /// every stream sending through this client shares. `None`: no limit, no
+    /// retry and nothing counted.
+    fn shared(&self) -> Option<Arc<shared::Shared>> {
+        None
+    }
 }
 
 pub enum HttpBody<S> {
@@ -108,6 +116,16 @@ pub enum HranaError {
     /// on the stream is gone.
     #[error("invalid baton: `{0}`")]
     InvalidBaton(String),
+    /// The server answered `429 Too Many Requests`. libsql-server does when
+    /// it cannot open the database connection a new stream needs, so nothing
+    /// of the request ran.
+    #[error("server busy: `{0}`")]
+    ServerBusy(String),
+    /// The database's `max_concurrent_requests` were all in flight (or held
+    /// by open transactions) for the whole `acquire_timeout`. Nothing was
+    /// sent.
+    #[error("no free slot among the {1} concurrent requests of the database after {0:?}")]
+    AcquireTimeout(std::time::Duration, usize),
 }
 
 impl HranaError {
@@ -115,6 +133,9 @@ impl HranaError {
     /// `status` is how the status is shown, e.g. `400 Bad Request`.
     pub(crate) fn from_response(code: u16, status: impl std::fmt::Display, body: &str) -> Self {
         let text = format!("status={}, body={}", status, body);
+        if code == 429 {
+            return HranaError::ServerBusy(text);
+        }
         if code != 400 {
             return HranaError::Api(text);
         }
@@ -147,6 +168,21 @@ impl HranaError {
             HranaError::StreamExpired(_) | HranaError::InvalidBaton(_)
         )
     }
+
+    /// Whether the request that failed with this error can be sent again
+    /// without the risk of running a statement twice, given that the request
+    /// opened its stream (it carried no baton).
+    ///
+    /// - The server was too busy to open the stream: nothing ran.
+    /// - The request or its response was lost on the way: its statements may
+    ///   have run, so only if they are all `read_only`.
+    pub(crate) fn can_retry(&self, read_only: bool) -> bool {
+        match self {
+            HranaError::ServerBusy(_) => true,
+            HranaError::Http(_) => read_only,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -169,6 +205,9 @@ where
 {
     stream: HranaStream<T>,
     close_stream: bool,
+    /// The statement only reads: outside a transaction it can be sent again
+    /// if the request is lost on the way.
+    read_only: bool,
     inner: Stmt,
     cols: Vec<String>,
 }
@@ -207,6 +246,7 @@ where
                 Ok(Statement {
                     stream,
                     close_stream,
+                    read_only: stmt.kind == StmtKind::Read,
                     inner,
                     cols,
                 })
@@ -218,7 +258,10 @@ where
         let mut stmt = self.inner.clone();
         bind_params(params.clone(), &mut stmt);
 
-        let result = self.stream.execute_inner(stmt, self.close_stream).await?;
+        let result = self
+            .stream
+            .execute_with(stmt, self.close_stream, self.read_only)
+            .await?;
         Ok(result.affected_row_count as usize)
     }
 
@@ -226,7 +269,10 @@ where
         let mut stmt = self.inner.clone();
         bind_params(params.clone(), &mut stmt);
 
-        let _ = self.stream.execute_inner(stmt, self.close_stream).await?;
+        let _ = self
+            .stream
+            .execute_with(stmt, self.close_stream, self.read_only)
+            .await?;
         Ok(())
     }
 
@@ -256,7 +302,10 @@ where
         if self.close_stream {
             let mut stmt = self.inner.clone();
             bind_params(params.clone(), &mut stmt);
-            let result = self.stream.execute_inner(stmt, true).await?;
+            let result = self
+                .stream
+                .execute_with(stmt, true, self.read_only)
+                .await?;
             Ok(super::Rows::new(BufferedRows::new(result)))
         } else {
             let rows = self.query_raw(params).await?;
@@ -283,10 +332,19 @@ where
     /// Runs `stmt` on a new stream and reads its rows from the server as they
     /// are asked for. The new stream is closed when the rows end or are
     /// dropped; the counters of `stream` are the ones updated.
-    pub(crate) async fn open_on_own_stream(stream: &HranaStream<T>, stmt: Stmt) -> Result<Self> {
+    ///
+    /// `read_only`: the statement only reads, so the request can be sent
+    /// again if it is lost on the way.
+    pub(crate) async fn open_on_own_stream(
+        stream: &HranaStream<T>,
+        stmt: Stmt,
+        read_only: bool,
+    ) -> Result<Self> {
         let own_stream = stream.sibling();
         // If this fails, dropping `own_stream` closes what was opened.
-        let cursor = own_stream.cursor(Batch::single(stmt)).await?;
+        let cursor = own_stream
+            .first_cursor(Batch::single(stmt), read_only)
+            .await?;
         let mut rows = Self::from_cursor(cursor, stream.clone()).await?;
         rows.own_stream = Some(own_stream);
         Ok(rows)
@@ -670,7 +728,7 @@ mod test {
         sender.respond(cursor(Some("c1"), 2));
         let stream = stream(&sender);
 
-        let mut rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true))
+        let mut rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true), true)
             .await
             .unwrap();
         assert!(rows.next().await.unwrap().is_some());
@@ -697,7 +755,7 @@ mod test {
         sender.respond(cursor(Some("c1"), 2));
         let stream = stream(&sender);
 
-        let mut rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true))
+        let mut rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true), true)
             .await
             .unwrap();
         assert!(rows.next().await.unwrap().is_some());
@@ -710,6 +768,80 @@ mod test {
     }
 
     #[tokio::test]
+    async fn streamed_rows_hold_a_slot_until_their_stream_is_closed() {
+        let sender = FakeSender::sharing(Some(1), true);
+        sender.respond(cursor(Some("c1"), 1));
+        let stream = stream(&sender);
+
+        let mut rows =
+            HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true), true)
+                .await
+                .unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+        assert_eq!(sender.stats().in_flight, 1);
+
+        assert!(rows.next().await.unwrap().is_none());
+        assert_eq!(sender.stats().in_flight, 0);
+        // The cursor request, and the one that closed the stream.
+        assert_eq!(sender.stats().requests, 2);
+    }
+
+    #[tokio::test]
+    async fn opening_streamed_rows_is_retried_only_for_a_statement_that_reads() {
+        let lost = || HranaError::Http("connection reset".to_string());
+
+        let sender = FakeSender::sharing(None, true);
+        sender.fail(lost()).respond(cursor(Some("c1"), 1));
+        HranaRows::open_on_own_stream(&stream(&sender), Stmt::new("SELECT x FROM t", true), true)
+            .await
+            .unwrap();
+        assert_eq!(sender.stats().retries, 1);
+
+        let sender = FakeSender::sharing(None, true);
+        sender.fail(lost());
+        let returning = Stmt::new("DELETE FROM t RETURNING x", true);
+        let err = HranaRows::open_on_own_stream(&stream(&sender), returning, false)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, HranaError::Http(_)), "{err}");
+        assert_eq!(sender.requests().len(), 1);
+        assert_eq!(sender.stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn a_prepared_statement_is_retried_only_if_it_reads() {
+        let lost = || HranaError::Http("connection reset".to_string());
+
+        let sender = FakeSender::sharing(None, true);
+        sender
+            .respond(pipeline(None, [describe(), close()]))
+            .fail(lost())
+            .respond(pipeline(None, [batch(), close()]))
+            .fail(lost())
+            .respond(pipeline(None, [batch(), close()]));
+        let select = Statement::new(stream(&sender), "SELECT 1 AS x".to_string(), true)
+            .await
+            .unwrap();
+        select.query(&Params::None).await.unwrap();
+        select.execute(&Params::None).await.unwrap();
+        assert_eq!(sender.stats().retries, 2);
+
+        let sender = FakeSender::sharing(None, true);
+        sender
+            .respond(pipeline(None, [describe(), close()]))
+            .fail(lost())
+            .fail(lost());
+        let insert = Statement::new(stream(&sender), "INSERT INTO t VALUES (1)".to_string(), true)
+            .await
+            .unwrap();
+        assert!(insert.execute(&Params::None).await.is_err());
+        assert!(insert.query(&Params::None).await.is_err());
+        assert_eq!(sender.stats().retries, 0);
+        assert_eq!(sender.requests().len(), 3);
+    }
+
+    #[tokio::test]
     async fn streamed_rows_leave_the_connection_stream_alone() {
         let sender = FakeSender::default();
         sender
@@ -717,7 +849,7 @@ mod test {
             .respond(pipeline(None, [batch(), close()]));
         let stream = stream(&sender);
 
-        let _rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true))
+        let _rows = HranaRows::open_on_own_stream(&stream, Stmt::new("SELECT x FROM t", true), true)
             .await
             .unwrap();
         // While the rows are open, another statement does not use (or wait
@@ -750,6 +882,35 @@ mod test {
             let err = HranaError::from_response(400, "400 Bad Request", body);
             assert!(matches!(err, HranaError::InvalidBaton(_)), "{err}");
             assert!(err.is_stream_lost());
+        }
+    }
+
+    #[test]
+    fn too_many_requests_has_its_own_error() {
+        let body = r#"{"error":"Timed out while opening database connection"}"#;
+        let err = HranaError::from_response(429, "429 Too Many Requests", body);
+        assert!(matches!(err, HranaError::ServerBusy(_)), "{err}");
+        assert!(err.to_string().contains("status=429 Too Many Requests"));
+    }
+
+    #[test]
+    fn only_what_cannot_run_a_statement_twice_is_retried() {
+        let busy = HranaError::ServerBusy(String::new());
+        let lost = HranaError::Http(String::new());
+        // The server opened no stream: nothing ran, whatever it was.
+        assert!(busy.can_retry(false));
+        assert!(busy.can_retry(true));
+        // The request may have run: only if it changed nothing.
+        assert!(lost.can_retry(true));
+        assert!(!lost.can_retry(false));
+        for other in [
+            HranaError::Api(String::new()),
+            HranaError::StreamExpired(String::new()),
+            HranaError::InvalidBaton(String::new()),
+            HranaError::StreamClosed(String::new()),
+            HranaError::UnexpectedResponse(String::new()),
+        ] {
+            assert!(!other.can_retry(true), "{other}");
         }
     }
 

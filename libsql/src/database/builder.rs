@@ -138,7 +138,7 @@ impl Builder<()> {
                     version: None,
                     namespace: None,
                     remote_encryption: None,
-                    http: Default::default(),
+                    http: crate::hrana::hyper::HttpClientOptions::remote(),
                 },
             }
         }
@@ -809,7 +809,7 @@ cfg_remote! {
         /// of the proxy in front of it), so the client does not reuse a
         /// connection the other side has already closed.
         ///
-        /// Default: the `hyper` default, 90 seconds.
+        /// Default: 20 seconds.
         pub fn pool_idle_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
             self.inner.http.pool_idle_timeout = Some(timeout);
             self
@@ -818,9 +818,69 @@ cfg_remote! {
         /// How many idle connections to the server the HTTP client keeps.
         /// `0` closes every connection after its request.
         ///
-        /// Default: the `hyper` default, no limit.
+        /// Default: as many as
+        /// [`max_concurrent_requests`](Self::max_concurrent_requests).
         pub fn pool_max_idle_per_host(mut self, max_idle: usize) -> Builder<Remote> {
             self.inner.http.pool_max_idle_per_host = Some(max_idle);
+            self
+        }
+
+        /// How many requests the database's connections have in flight at
+        /// once; `0` for no limit. Requests over the limit wait their turn,
+        /// first come first served, for up to
+        /// [`acquire_timeout`](Self::acquire_timeout).
+        ///
+        /// A statement outside a transaction counts while its request is in
+        /// flight. A transaction counts from its `BEGIN` until it is
+        /// committed, rolled back or dropped, and rows read with
+        /// `Connection::query_stream` until the last one is read or they are
+        /// dropped, because those keep a stream, and with it a database
+        /// connection, open on the server. So do not wait, inside a
+        /// transaction, for a statement outside it when every slot may be
+        /// held by transactions doing the same.
+        ///
+        /// The limit keeps a burst from opening one TCP connection per
+        /// request (HTTP/1 carries one request at a time per connection) and
+        /// from asking the server for more database connections than it
+        /// allows (128 by default on libsql-server, after which it answers
+        /// `429`). It is a limit on requests, not on TCP connections: while
+        /// its pool is cold, the HTTP client can open a few more connections
+        /// than this.
+        ///
+        /// Default: 16.
+        pub fn max_concurrent_requests(mut self, max: usize) -> Builder<Remote> {
+            self.inner.http.max_concurrent_requests = Some(max);
+            self
+        }
+
+        /// How long a request waits for its turn when
+        /// [`max_concurrent_requests`](Self::max_concurrent_requests) are in
+        /// flight, before it fails with an error for which
+        /// `Error::is_acquire_timeout` is true.
+        ///
+        /// Default: 10 seconds.
+        pub fn acquire_timeout(mut self, timeout: std::time::Duration) -> Builder<Remote> {
+            self.inner.http.acquire_timeout = Some(timeout);
+            self
+        }
+
+        /// Whether a request that fails is sent a second time, when that
+        /// cannot run a statement twice:
+        ///
+        /// - the server answered `429 Too Many Requests` to a request that
+        ///   opens a stream (any statement outside a transaction, and a
+        ///   transaction's `BEGIN`): it had no database connection for the
+        ///   stream, so nothing ran. The retry goes out 100 ms later;
+        /// - the request, or its response, was lost on the way (the TCP
+        ///   connection failed), and it is a statement outside a transaction
+        ///   that only reads.
+        ///
+        /// Never sent again: a statement that writes and may have reached the
+        /// server, and anything inside a transaction.
+        ///
+        /// Default: `true`.
+        pub fn retry(mut self, retry: bool) -> Builder<Remote> {
+            self.inner.http.retry = retry;
             self
         }
 

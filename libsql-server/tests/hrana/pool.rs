@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use hyper::Uri;
-use libsql::{Builder, Connection, Database};
+use libsql::{Builder, Connection, Database, TransactionBehavior};
 use libsql_server::config::{DbConfig, UserApiConfig};
 use tempfile::tempdir;
 use tower::Service;
@@ -52,8 +52,21 @@ fn sim() -> turmoil::Sim<'static> {
         .build()
 }
 
+/// A simulation where every message takes the same time, for the tests that
+/// look at what happens at the same time.
+fn even_sim() -> turmoil::Sim<'static> {
+    turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(1000))
+        .min_message_latency(Duration::from_millis(5))
+        .max_message_latency(Duration::from_millis(5))
+        .build()
+}
+
+const URL: &str = "http://primary:8080";
+
+/// A remote database with the default settings.
 async fn open(connector: &CountingConnector) -> libsql::Result<Database> {
-    Builder::new_remote("http://primary:8080".to_string(), String::new())
+    Builder::new_remote(URL.to_string(), String::new())
         .connector(connector.clone())
         .build()
         .await
@@ -121,9 +134,10 @@ async fn count(conn: &Connection) -> libsql::Result<i64> {
 }
 
 /// Lets the requests that the client sends in the background, to close a
-/// stream it is done with, reach the server.
+/// stream it is done with, get their answer. A message takes up to 100 ms in
+/// the simulation.
 async fn settle() {
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
 #[test]
@@ -448,7 +462,7 @@ fn transactions_run_beside_plain_statements() {
 
         // A second transaction beside the first one.
         let reader = other
-            .transaction_with_behavior(libsql::TransactionBehavior::ReadOnly)
+            .transaction_with_behavior(TransactionBehavior::ReadOnly)
             .await?;
         assert_eq!(count(&reader).await?, 0);
         assert_open_streams(2);
@@ -477,7 +491,7 @@ fn transactions_run_beside_plain_statements() {
 fn clones_of_a_connection_run_statements_at_the_same_time() {
     const TASKS: i64 = 16;
 
-    let mut sim = sim();
+    let mut sim = even_sim();
     sim.host("primary", super::make_standalone_server);
     sim.client("client", async {
         let connector = CountingConnector::default();
@@ -565,7 +579,9 @@ fn a_connection_counts_the_changes_of_its_own_statements() {
 
 #[test]
 fn streamed_rows_hold_a_stream_only_while_they_are_read() {
-    const ROWS: i64 = 500;
+    // Few enough to fit in the simulated socket's buffer while they are not
+    // read: turmoil has no flow control, and panics when the buffer is full.
+    const ROWS: i64 = 40;
 
     let mut sim = sim();
     sim.host("primary", || server_with_connections(2));
@@ -650,6 +666,221 @@ fn statements_work_again_after_a_network_partition() {
         conn.execute("insert into t(x) values (2)", ()).await?;
         assert_eq!(count(&conn).await?, 2);
         assert_eq!(connector.connects(), 2);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn a_burst_opens_no_more_tcp_connections_than_the_limit() {
+    const LIMIT: usize = 4;
+    const TASKS: i64 = 64;
+
+    let mut sim = even_sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let connector = CountingConnector::default();
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(connector.clone())
+            .max_concurrent_requests(LIMIT)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        // Without the limit this opens a TCP connection per task (see
+        // `clones_of_a_connection_run_statements_at_the_same_time`), each
+        // with its handshake, and asks the server for as many database
+        // connections.
+        let tasks = (0..TASKS).map(|i| {
+            let db = &db;
+            async move {
+                let conn = db.connect()?;
+                conn.execute("insert into t(x) values (?)", [i]).await?;
+                let stats = db.stats().unwrap();
+                assert!(stats.in_flight <= LIMIT, "{stats:?}");
+                let mut rows = conn.query("select x from t where x = ?", [i]).await?;
+                let value: i64 = rows.next().await?.unwrap().get(0)?;
+                libsql::Result::Ok(value)
+            }
+        });
+        let values = futures::future::try_join_all(tasks).await?;
+
+        assert_eq!(values, (0..TASKS).collect::<Vec<_>>());
+        // Exactly the limit because here every TCP connection takes the same
+        // time to open. When they do not, the HTTP client can open a few
+        // more while its pool is cold: a request that gets a connection
+        // another request just gave back leaves its own connect to finish
+        // in the background.
+        assert_eq!(connector.connects(), LIMIT);
+        assert_open_streams(0);
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.max_concurrent_requests, Some(LIMIT));
+        assert_eq!(stats.connects, LIMIT as u64);
+        assert_eq!(stats.requests, 1 + 2 * TASKS as u64);
+        assert_eq!((stats.in_flight, stats.waiting, stats.retries), (0, 0, 0));
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn a_transaction_holds_a_slot_until_it_ends() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(CountingConnector::default())
+            .max_concurrent_requests(2)
+            .acquire_timeout(Duration::from_secs(1))
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        let tx1 = conn
+            .transaction_with_behavior(TransactionBehavior::ReadOnly)
+            .await?;
+        let tx2 = conn
+            .transaction_with_behavior(TransactionBehavior::ReadOnly)
+            .await?;
+        assert_open_streams(2);
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.in_flight, stats.open_transactions), (2, 2));
+        // Their own statements go on.
+        assert_eq!(count(&tx1).await?, 0);
+
+        // Each keeps a stream open on the server, so they count between
+        // their requests too: a statement outside them has to wait.
+        let before = tokio::time::Instant::now();
+        let err = count(&conn).await.unwrap_err();
+        assert!(err.is_acquire_timeout(), "{err}");
+        assert_eq!(before.elapsed(), Duration::from_secs(1));
+        assert_eq!(db.stats().unwrap().waiting, 0);
+
+        tx1.commit().await?;
+        assert_eq!(count(&conn).await?, 0);
+
+        drop(tx2);
+        settle().await;
+        assert_open_streams(0);
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn a_statement_the_busy_server_refused_is_sent_once_more() {
+    let mut sim = sim();
+    // The server waits a second for its one database connection, then
+    // answers `429`.
+    sim.host("primary", || server_with_connections(1));
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+
+        // The transaction's stream has the connection.
+        let tx = conn.transaction().await?;
+        tx.execute("insert into t(x) values (1)", ()).await?;
+
+        // Refused twice: the error is returned.
+        let err = conn
+            .execute("insert into t(x) values (2)", ())
+            .await
+            .unwrap_err();
+        assert!(err.is_server_busy(), "{err}");
+        assert_eq!(db.stats().unwrap().retries, 1);
+
+        // Refused once, and the connection is free when it is sent again:
+        // the caller sees no error. A write can be sent twice here, because
+        // the server opened no stream for the first one, so it never ran.
+        let (inserted, committed) =
+            tokio::join!(conn.execute("insert into t(x) values (3)", ()), async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                tx.commit().await
+            });
+        committed?;
+        assert_eq!(inserted?, 1);
+        assert_eq!(db.stats().unwrap().retries, 2);
+        assert_eq!(count(&conn).await?, 2);
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn nothing_is_sent_again_when_retry_is_off() {
+    let mut sim = sim();
+    sim.host("primary", || server_with_connections(1));
+    sim.client("client", async {
+        let db = Builder::new_remote(URL.to_string(), String::new())
+            .connector(CountingConnector::default())
+            .retry(false)
+            .build()
+            .await?;
+        let conn = db.connect()?;
+        conn.execute("create table t(x integer)", ()).await?;
+        let tx = conn.transaction().await?;
+        let requests = db.stats().unwrap().requests;
+
+        let err = count(&conn).await.unwrap_err();
+
+        assert!(err.is_server_busy(), "{err}");
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.requests - requests, stats.retries), (1, 0));
+        tx.rollback().await?;
+
+        Ok(())
+    });
+
+    sim.run().unwrap();
+}
+
+#[test]
+fn stats_tell_what_the_connections_do() {
+    let mut sim = sim();
+    sim.host("primary", super::make_standalone_server);
+    sim.client("client", async {
+        let db = open(&CountingConnector::default()).await?;
+        let stats = db.stats().unwrap();
+        assert_eq!(stats.max_concurrent_requests, Some(16), "the default");
+        assert_eq!((stats.connects, stats.requests), (0, 0));
+
+        // Connecting sends nothing.
+        let conn = db.connect()?;
+        assert_eq!(db.stats().unwrap().requests, 0);
+
+        conn.execute("create table t(x integer)", ()).await?;
+        assert_eq!(count(&conn).await?, 0);
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.connects, stats.requests), (1, 2));
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
+
+        let tx = conn.transaction().await?;
+        tx.execute("insert into t(x) values (1)", ()).await?;
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.in_flight, stats.open_transactions), (1, 1));
+        tx.commit().await?;
+
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.connects, stats.requests), (1, 5));
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
+        assert_eq!((stats.waiting, stats.retries), (0, 0));
+
+        // Only a remote database has them.
+        let local = Database::open_in_memory()?;
+        assert_eq!(local.stats(), None);
 
         Ok(())
     });

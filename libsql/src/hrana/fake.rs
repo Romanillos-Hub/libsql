@@ -1,6 +1,7 @@
 //! A fake HTTP transport for the unit tests of the Hrana client: it records
 //! the requests and answers them with the responses queued by the test.
 
+use crate::hrana::shared::{RemoteStats, Shared};
 use crate::hrana::{HranaError, HttpBody, HttpSend, Result};
 use bytes::Bytes;
 use serde_json::{json, Value};
@@ -44,6 +45,7 @@ impl FakeRequest {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FakeSender {
     inner: Arc<Mutex<Inner>>,
+    shared: Option<Arc<Shared>>,
 }
 
 #[derive(Debug, Default)]
@@ -53,6 +55,23 @@ struct Inner {
 }
 
 impl FakeSender {
+    /// A sender whose streams share a limit of `max_concurrent_requests`
+    /// (waiting at most 20 ms for a slot) and the retry rule.
+    pub(crate) fn sharing(max_concurrent_requests: Option<usize>, retry: bool) -> Self {
+        FakeSender {
+            inner: Default::default(),
+            shared: Some(Arc::new(Shared::new(
+                max_concurrent_requests,
+                Some(std::time::Duration::from_millis(20)),
+                retry,
+            ))),
+        }
+    }
+
+    pub(crate) fn stats(&self) -> RemoteStats {
+        self.shared.as_ref().unwrap().stats()
+    }
+
     /// Queues the body of a `200 OK` response.
     pub(crate) fn respond(&self, body: impl ToString) -> &Self {
         self.push(Ok(body.to_string()))
@@ -100,6 +119,25 @@ impl HttpSend for FakeSender {
     fn oneshot(self, url: Arc<str>, _auth: Arc<str>, body: String) {
         self.record(&url, &body, true);
     }
+
+    fn shared(&self) -> Option<Arc<Shared>> {
+        self.shared.clone()
+    }
+}
+
+/// The answer of libsql-server when it has no database connection for a new
+/// stream.
+pub(crate) fn server_busy() -> HranaError {
+    HranaError::from_response(
+        429,
+        "429 Too Many Requests",
+        r#"{"error":"Timed out while opening database connection"}"#,
+    )
+}
+
+/// A request that got no response.
+pub(crate) fn connection_lost() -> HranaError {
+    HranaError::Http("connection closed before message completed".to_string())
 }
 
 /// The error of libsql-server for a stream that sat idle for too long.

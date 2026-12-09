@@ -126,6 +126,7 @@ hrana = [
   "dep:serde_json",
   "dep:futures",
   "dep:tokio",
+  "tokio/time",
   "dep:tokio-util",
   "dep:bytes",
   "dep:libsql-hrana",

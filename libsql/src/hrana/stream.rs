@@ -1,5 +1,6 @@
 use crate::hrana::cursor::{Cursor, CursorReq};
 use crate::hrana::proto::{Batch, BatchResult, DescribeResult, Stmt, StmtResult};
+use crate::hrana::shared::{Shared, Slot, RETRY_BUSY_AFTER};
 use crate::hrana::{CursorResponseError, HranaError, HttpSend, Result};
 use bytes::{Bytes, BytesMut};
 use futures::Stream;
@@ -57,6 +58,7 @@ where
     ) -> Self {
         tracing::trace!("opening stream");
         let origin = Origin {
+            shared: client.shared(),
             client,
             pipeline_url,
             cursor_url,
@@ -94,15 +96,17 @@ where
     /// alive, to find expired after 10 idle seconds, to lose in a server
     /// restart or to close afterwards, and statements sent through clones of
     /// one connection do not wait for each other.
-    fn one_shot(&self) -> Result<RawStream<T>> {
+    ///
+    /// `read_only`: the request only reads, so it can be sent again if it or
+    /// its response is lost on the way.
+    fn one_shot(&self, read_only: bool) -> Result<RawStream<T>> {
         // Not for what is left of a transaction that the server lost.
         if self.inner.state.lost.load(Ordering::SeqCst) {
             return Err(transaction_lost());
         }
-        Ok(RawStream::new(
-            &self.inner.origin,
-            Arc::new(StreamState::default()),
-        ))
+        let mut stream = RawStream::new(&self.inner.origin, Arc::new(StreamState::default()));
+        stream.read_only = read_only;
+        Ok(stream)
     }
 
     /// Whether a request that closes the stream can have a stream of its own:
@@ -155,7 +159,19 @@ where
     }
 
     pub(super) async fn execute_inner(&self, stmt: Stmt, close_stream: bool) -> Result<StmtResult> {
-        let mut batch_res = self.batch_inner(Batch::single(stmt), close_stream).await?;
+        self.execute_with(stmt, close_stream, false).await
+    }
+
+    /// `read_only`: see [`HranaStream::batch_with`].
+    pub(super) async fn execute_with(
+        &self,
+        stmt: Stmt,
+        close_stream: bool,
+        read_only: bool,
+    ) -> Result<StmtResult> {
+        let mut batch_res = self
+            .batch_with(Batch::single(stmt), close_stream, read_only)
+            .await?;
         if let Some(Some(error)) = batch_res.step_errors.pop() {
             return Err(HranaError::StreamError(error));
         }
@@ -173,10 +189,23 @@ where
         batch: Batch,
         close_stream: bool,
     ) -> Result<BatchResult> {
+        self.batch_with(batch, close_stream, false).await
+    }
+
+    /// `read_only`: every statement of the batch only reads. Outside a
+    /// transaction such a batch is sent again, once, if the request or its
+    /// response is lost on the way; a batch that writes never is, because it
+    /// may have run.
+    pub(crate) async fn batch_with(
+        &self,
+        batch: Batch,
+        close_stream: bool,
+        read_only: bool,
+    ) -> Result<BatchResult> {
         let (resp, get_autocommit) = if self.runs_one_shot(close_stream) {
             tracing::trace!("send Hrana SQL batch (on a stream of its own)");
             let [resp, _] = self
-                .one_shot()?
+                .one_shot(read_only)?
                 .send_requests([
                     StreamRequest::Batch(BatchStreamReq { batch }),
                     StreamRequest::Close(CloseStreamReq {}),
@@ -244,6 +273,21 @@ where
         Ok(cursor)
     }
 
+    /// Opens a cursor as the first request of this stream, for a batch that
+    /// only reads if `read_only`: then the request can be sent again if it is
+    /// lost on the way.
+    pub(super) async fn first_cursor(
+        &self,
+        batch: Batch,
+        read_only: bool,
+    ) -> Result<Cursor<T::Stream>> {
+        let mut client = self.inner.stream.lock().await;
+        client.read_only = read_only && client.baton.borrow().is_none();
+        let cursor = client.open_cursor(batch).await;
+        client.read_only = false;
+        cursor
+    }
+
     pub async fn store_sql(&self, sql: String) -> Result<StoredSql<T>> {
         let mut client = self.inner.stream.lock().await;
         let sql_id = client.next_sql_id();
@@ -289,7 +333,7 @@ where
         };
         let resp = if one_shot {
             let [resp, _] = self
-                .one_shot()?
+                .one_shot(true)?
                 .send_requests([
                     StreamRequest::Describe(req),
                     StreamRequest::Close(CloseStreamReq {}),
@@ -378,6 +422,8 @@ where
 /// same database.
 #[derive(Debug)]
 struct Origin<T> {
+    /// The limit, retry rule and counters of the database, if it has them.
+    shared: Option<Arc<Shared>>,
     client: T,
     pipeline_url: Arc<str>,
     cursor_url: Arc<str>,
@@ -422,6 +468,13 @@ where
     auth_token: Arc<str>,
     sql_id_generator: RefCell<SqlId>,
     state: Arc<StreamState>,
+    shared: Option<Arc<Shared>>,
+    /// The stream's place among the database's concurrent requests, held
+    /// from its first request until the stream is closed: for one request
+    /// outside a transaction, for the whole of a transaction.
+    slot: RefCell<Option<Slot>>,
+    /// The requests of this stream only read.
+    read_only: bool,
 }
 
 impl<T> RawStream<T>
@@ -437,6 +490,66 @@ where
             sql_id_generator: RefCell::new(0),
             baton: RefCell::new(None),
             state,
+            shared: origin.shared.clone(),
+            slot: RefCell::new(None),
+            read_only: false,
+        }
+    }
+
+    /// Sends one HTTP request of the stream.
+    ///
+    /// The first request of a stream waits for a place among the database's
+    /// concurrent requests, and is sent a second time if the first try fails
+    /// in a way that cannot have run its statements: see
+    /// [`HranaError::can_retry`]. A request with a baton is never sent again:
+    /// the server may have run it, and it has changed the baton if it did.
+    async fn http(&mut self, url: Arc<str>, body: String) -> Result<T::Stream> {
+        let opens_stream = self.baton.borrow().is_none();
+        let Some(shared) = self.shared.clone() else {
+            return self
+                .client
+                .http_send(url, self.auth_token.clone(), body)
+                .await
+                .inspect_err(|e| self.on_error(e));
+        };
+
+        if self.slot.borrow().is_none() {
+            let transaction = self.state.transaction.load(Ordering::SeqCst);
+            let slot = shared.acquire(transaction).await?;
+            *self.slot.borrow_mut() = Some(slot);
+        }
+        let mut retried = false;
+        let result = loop {
+            shared.count_request();
+            let result = self
+                .client
+                .http_send(url.clone(), self.auth_token.clone(), body.clone())
+                .await;
+            match &result {
+                Err(e)
+                    if !retried
+                        && opens_stream
+                        && shared.retry()
+                        && e.can_retry(self.read_only) =>
+                {
+                    tracing::debug!("sending the request again after: {e}");
+                    retried = true;
+                    shared.count_retry();
+                    if matches!(e, HranaError::ServerBusy(_)) {
+                        tokio::time::sleep(RETRY_BUSY_AFTER).await;
+                    }
+                }
+                _ => break result,
+            }
+        };
+        result.inspect_err(|e| self.on_error(e))
+    }
+
+    /// Gives the stream's place back once the stream is closed, or was never
+    /// opened because its first request failed.
+    fn release_if_closed(&self) {
+        if self.baton.borrow().is_none() {
+            self.slot.borrow_mut().take();
         }
     }
 
@@ -446,17 +559,19 @@ where
     }
 
     pub async fn open_cursor(&mut self, batch: Batch) -> Result<Cursor<T::Stream>> {
+        let cursor = self.open_cursor_inner(batch).await;
+        self.release_if_closed();
+        cursor
+    }
+
+    async fn open_cursor_inner(&mut self, batch: Batch) -> Result<Cursor<T::Stream>> {
         self.check_not_lost()?;
         let msg = CursorReq {
             baton: self.baton.borrow().clone(),
             batch,
         };
         let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
-        let stream = self
-            .client
-            .http_send(self.cursor_url.clone(), self.auth_token.clone(), body)
-            .await
-            .inspect_err(|e| self.on_error(e))?;
+        let stream = self.http(self.cursor_url.clone(), body).await?;
         let (cursor, mut response) = Cursor::open(stream).await?;
         if let Some(base_url) = response.base_url.take() {
             self.pipeline_url = Arc::from(format!("{base_url}/v3/pipeline"));
@@ -479,6 +594,15 @@ where
         &mut self,
         requests: [StreamRequest; N],
     ) -> Result<[StreamResponse; N]> {
+        let responses = self.send_requests_inner(requests).await;
+        self.release_if_closed();
+        responses
+    }
+
+    async fn send_requests_inner<const N: usize>(
+        &mut self,
+        requests: [StreamRequest; N],
+    ) -> Result<[StreamResponse; N]> {
         self.check_not_lost()?;
         tracing::trace!(
             "client stream sending {} requests with baton `{}`: {:?}",
@@ -491,11 +615,7 @@ where
             requests: Vec::from(requests),
         };
         let body = serde_json::to_string(&msg).map_err(HranaError::Json)?;
-        let body = self
-            .client
-            .http_send(self.pipeline_url.clone(), self.auth_token.clone(), body)
-            .await
-            .inspect_err(|e| self.on_error(e))?;
+        let body = self.http(self.pipeline_url.clone(), body).await?;
         let body = stream_to_bytes(body).await?;
         let mut response: PipelineRespBody = serde_json::from_slice(&body)?;
         if let Some(base_url) = response.base_url.take() {
@@ -587,6 +707,7 @@ where
             tracing::trace!("closing client stream (baton: `{}`)", baton);
         }
         *self.sql_id_generator.borrow_mut() = 0;
+        self.slot.borrow_mut().take();
     }
 
     /// Fails if the stream carried a transaction and the server lost it.
@@ -637,6 +758,9 @@ where
                 requests: vec![StreamRequest::Close(CloseStreamReq {})],
             })
             .unwrap();
+            if let Some(shared) = &self.shared {
+                shared.count_request();
+            }
             self.client
                 .clone()
                 .oneshot(self.pipeline_url.clone(), self.auth_token.clone(), req);
@@ -742,8 +866,8 @@ pub enum SqlDescription {
 mod test {
     use super::HranaStream;
     use crate::hrana::fake::{
-        autocommit, batch, batch_of, close, describe, execute, invalid_baton, pipeline,
-        stmt_result, stream_expired, FakeSender,
+        autocommit, batch, batch_of, close, connection_lost, describe, execute, invalid_baton,
+        pipeline, server_busy, stmt_result, stream_expired, FakeSender,
     };
     use crate::hrana::proto::{Batch, Stmt};
     use crate::hrana::transaction::HttpTransaction;
@@ -904,6 +1028,193 @@ mod test {
         let requests = sender.requests();
         assert_eq!(requests[1].baton(), Some("b1"));
         assert_eq!(requests[1].kinds(), ["describe"]);
+    }
+
+    #[tokio::test]
+    async fn a_statement_outside_a_transaction_holds_a_slot_for_its_request() {
+        let sender = FakeSender::sharing(Some(1), true);
+        sender
+            .respond(pipeline(None, [batch(), close()]))
+            .respond(pipeline(None, [describe(), close()]))
+            .fail(HranaError::Api("status=500".to_string()))
+            .respond(pipeline(None, [batch(), close()]));
+        let stream = stream(&sender);
+
+        // One slot is enough for any number of them, one after another, and
+        // a request that fails gives its slot back too.
+        stream.batch_inner(one("INSERT"), true).await.unwrap();
+        stream.describe(&"SELECT 1".to_string()).await.unwrap();
+        stream.batch_inner(one("INSERT"), true).await.unwrap_err();
+        stream.batch_inner(one("INSERT"), true).await.unwrap();
+
+        let stats = sender.stats();
+        assert_eq!(stats.in_flight, 0);
+        assert_eq!(stats.requests, 4);
+        assert_eq!(stats.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn a_transaction_holds_a_slot_until_it_ends() {
+        let sender = FakeSender::sharing(Some(1), true);
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [batch(), autocommit(false)]))
+            .respond(pipeline(None, [execute(), autocommit(true), close()]))
+            .respond(pipeline(None, [batch(), close()]));
+        let conn = stream(&sender);
+        let mut tx = HttpTransaction::open(conn.sibling(), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+        tx.stream().batch_inner(one("INSERT"), false).await.unwrap();
+        let stats = sender.stats();
+        assert_eq!((stats.in_flight, stats.open_transactions), (1, 1));
+
+        // Its stream is open on the server between its requests, so with a
+        // limit of one, a statement outside it has to wait.
+        let err = conn.batch_inner(one("SELECT 1"), true).await.unwrap_err();
+        assert!(matches!(err, HranaError::AcquireTimeout(_, 1)), "{err}");
+        assert_eq!(sender.requests().len(), 2, "and nothing is sent for it");
+
+        tx.commit().await.unwrap();
+        let stats = sender.stats();
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
+        conn.batch_inner(one("SELECT 1"), true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_transaction_that_is_dropped_or_lost_gives_its_slot_back() {
+        let sender = FakeSender::sharing(Some(1), true);
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .respond(pipeline(Some("b2"), [batch(), autocommit(false)]))
+            .fail(stream_expired());
+
+        let tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+        assert_eq!(sender.stats().open_transactions, 1);
+        drop(tx);
+        let stats = sender.stats();
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
+
+        let tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+        tx.stream().batch_inner(one("INSERT"), false).await.unwrap_err();
+        let stats = sender.stats();
+        assert_eq!((stats.in_flight, stats.open_transactions), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_request_the_busy_server_refused_is_sent_once_more() {
+        let sender = FakeSender::sharing(None, true);
+        sender
+            .fail(server_busy())
+            .respond(pipeline(None, [batch(), close()]));
+        let stream = stream(&sender);
+
+        // Whatever the statement: the server opened no stream, so none of it
+        // ran.
+        stream.batch_inner(one("INSERT"), true).await.unwrap();
+
+        let requests = sender.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+        assert_eq!(sender.stats().retries, 1);
+        assert_eq!(sender.stats().requests, 2);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_sent_twice_at_most() {
+        let sender = FakeSender::sharing(Some(1), true);
+        sender.fail(server_busy()).fail(server_busy());
+        let stream = stream(&sender);
+
+        let err = stream.batch_inner(one("INSERT"), true).await.unwrap_err();
+
+        assert!(matches!(err, HranaError::ServerBusy(_)), "{err}");
+        assert_eq!(sender.requests().len(), 2);
+        assert_eq!(sender.stats().in_flight, 0);
+    }
+
+    #[tokio::test]
+    async fn the_begin_of_a_transaction_is_retried_but_nothing_after_it() {
+        let sender = FakeSender::sharing(None, true);
+        sender
+            .fail(server_busy())
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .fail(server_busy());
+        let tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+        assert_eq!(sender.stats().retries, 1);
+
+        // With a baton the request may have run, and moved the baton on.
+        let err = tx
+            .stream()
+            .batch_with(one("SELECT 1"), false, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HranaError::ServerBusy(_)), "{err}");
+        assert_eq!(sender.stats().retries, 1);
+
+        let sender = FakeSender::sharing(None, true);
+        sender
+            .respond(pipeline(Some("b1"), [batch(), autocommit(false)]))
+            .fail(connection_lost());
+        let tx = HttpTransaction::open(stream(&sender), TransactionBehavior::Deferred)
+            .await
+            .unwrap();
+        let err = tx
+            .stream()
+            .batch_with(one("SELECT 1"), false, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HranaError::Http(_)), "{err}");
+        assert_eq!(sender.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lost_request_is_sent_again_only_if_it_reads() {
+        let sender = FakeSender::sharing(None, true);
+        sender
+            .fail(connection_lost())
+            .respond(pipeline(None, [batch(), close()]))
+            .fail(connection_lost())
+            .respond(pipeline(None, [describe(), close()]));
+        let stream = stream(&sender);
+        stream
+            .batch_with(one("SELECT 1"), true, true)
+            .await
+            .unwrap();
+        stream.describe(&"SELECT 1".to_string()).await.unwrap();
+        assert_eq!(sender.stats().retries, 2);
+
+        // A write may have reached the server and run: sending it again
+        // could run it twice.
+        let sender = FakeSender::sharing(None, true);
+        sender.fail(connection_lost());
+        let stream = self::stream(&sender);
+        let err = stream.batch_inner(one("INSERT"), true).await.unwrap_err();
+        assert!(matches!(err, HranaError::Http(_)), "{err}");
+        assert_eq!(sender.requests().len(), 1);
+        assert_eq!(sender.stats().retries, 0);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_again_when_retry_is_off() {
+        for failure in [server_busy, connection_lost] {
+            let sender = FakeSender::sharing(None, false);
+            sender.fail(failure());
+            let stream = stream(&sender);
+
+            stream
+                .batch_with(one("SELECT 1"), true, true)
+                .await
+                .unwrap_err();
+
+            assert_eq!(sender.requests().len(), 1);
+        }
     }
 
     #[tokio::test]

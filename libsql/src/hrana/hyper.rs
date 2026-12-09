@@ -1,10 +1,12 @@
 use crate::connection::{BatchRows, Conn};
 use crate::hrana::connection::HttpConnection;
+use crate::hrana::shared::Shared;
 use crate::hrana::proto::{Batch, Stmt};
 use crate::hrana::stream::HranaStream;
 use crate::hrana::transaction::{HttpTransaction, TxScopeCounter};
 use crate::hrana::{bind_params, unwrap_err, HranaError, HttpSend, Result};
 use crate::params::Params;
+use crate::parser::StmtKind;
 use crate::transaction::Tx;
 use crate::util::ConnectorService;
 use crate::{Error, Rows, Statement};
@@ -23,11 +25,35 @@ use super::{BufferedRows, HranaRows, StmtResultRows};
 pub type ByteStream = Box<dyn Stream<Item = std::io::Result<Bytes>> + Send + Sync + Unpin>;
 
 /// Settings of the HTTP client that a remote database's connections share.
-/// `None` keeps the `hyper` default.
+///
+/// The default changes nothing: `hyper`'s connection pool settings, no limit
+/// on concurrent requests, no retry.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HttpClientOptions {
     pub(crate) pool_idle_timeout: Option<Duration>,
     pub(crate) pool_max_idle_per_host: Option<usize>,
+    /// `None` or `Some(0)`: no limit.
+    pub(crate) max_concurrent_requests: Option<usize>,
+    /// `None`: wait for ever.
+    pub(crate) acquire_timeout: Option<Duration>,
+    pub(crate) retry: bool,
+}
+
+impl HttpClientOptions {
+    pub(crate) const DEFAULT_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+    pub(crate) const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 16;
+    pub(crate) const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// What a remote `Database` uses unless its builder says otherwise.
+    pub(crate) fn remote() -> Self {
+        HttpClientOptions {
+            pool_idle_timeout: Some(Self::DEFAULT_POOL_IDLE_TIMEOUT),
+            pool_max_idle_per_host: None,
+            max_concurrent_requests: Some(Self::DEFAULT_MAX_CONCURRENT_REQUESTS),
+            acquire_timeout: Some(Self::DEFAULT_ACQUIRE_TIMEOUT),
+            retry: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -37,6 +63,7 @@ pub struct HttpSender {
     namespace: Option<HeaderValue>,
     #[cfg(any(feature = "remote", feature = "sync"))]
     remote_encryption: Option<crate::database::EncryptionContext>,
+    shared: Arc<Shared>,
 }
 
 impl HttpSender {
@@ -78,9 +105,29 @@ impl HttpSender {
         if let Some(timeout) = options.pool_idle_timeout {
             builder.pool_idle_timeout(timeout);
         }
-        if let Some(max_idle) = options.pool_max_idle_per_host {
+        // No more requests than the limit are in flight at once, so idle
+        // connections beyond it would never all be used.
+        let max_idle = options
+            .pool_max_idle_per_host
+            .or(options.max_concurrent_requests.filter(|max| *max > 0));
+        if let Some(max_idle) = max_idle {
             builder.pool_max_idle_per_host(max_idle);
         }
+        let shared = Arc::new(Shared::new(
+            options.max_concurrent_requests,
+            options.acquire_timeout,
+            options.retry,
+        ));
+        let connector = {
+            use tower::ServiceExt;
+
+            // One call per TCP connection the client opens.
+            let shared = shared.clone();
+            ConnectorService::new(connector.map_request(move |uri| {
+                shared.count_connect();
+                uri
+            }))
+        };
         let inner = builder.build(connector);
         Self {
             inner,
@@ -88,7 +135,12 @@ impl HttpSender {
             namespace,
             #[cfg(any(feature = "remote", feature = "sync"))]
             remote_encryption,
+            shared,
         }
+    }
+
+    pub(crate) fn stats(&self) -> crate::hrana::shared::RemoteStats {
+        self.shared.stats()
     }
 
     async fn send(
@@ -158,6 +210,10 @@ impl HttpSend for HttpSender {
         } else {
             tracing::warn!("tried to send request to `{url}` while no runtime was available");
         }
+    }
+
+    fn shared(&self) -> Option<Arc<Shared>> {
+        Some(self.shared.clone())
     }
 }
 
@@ -358,16 +414,15 @@ impl Tx for HttpTransaction<HttpSender> {
 }
 
 impl<T: HttpSend> HranaStream<T> {
-    /// The first statement of `sql` with `params` bound, if it runs outside a
-    /// transaction: this stream is in autocommit and the statement does not
-    /// begin one. Otherwise the statement belongs on this stream, and the
-    /// params are given back.
+    /// The first statement of `sql` with `params` bound, and whether it only
+    /// reads, if it runs outside a transaction: this stream is in autocommit
+    /// and the statement does not begin one. Otherwise the statement belongs
+    /// on this stream, and the params are given back.
     fn outside_transaction(
         &self,
         sql: &str,
         params: Params,
-    ) -> crate::Result<std::result::Result<Stmt, Params>> {
-        use crate::parser::StmtKind;
+    ) -> crate::Result<std::result::Result<(Stmt, bool), Params>> {
 
         let Some(parsed) = crate::parser::Statement::parse(sql).next() else {
             return Err(crate::Error::Misuse(
@@ -384,7 +439,7 @@ impl<T: HttpSend> HranaStream<T> {
         }
         let mut stmt = Stmt::new(parsed.stmt, true);
         bind_params(params, &mut stmt);
-        Ok(Ok(stmt))
+        Ok(Ok((stmt, parsed.kind == StmtKind::Read)))
     }
 }
 
@@ -402,7 +457,7 @@ impl Conn for HranaStream<HttpSender> {
             let mut stmt = Stmt::new(s.stmt, false);
             bind_params(params, &mut stmt);
             let result = self
-                .execute_inner(stmt, close)
+                .execute_with(stmt, close, s.kind == StmtKind::Read)
                 .await
                 .map_err(|e| crate::Error::Hrana(e.into()))?;
             Ok(result.affected_row_count)
@@ -417,15 +472,17 @@ impl Conn for HranaStream<HttpSender> {
         let mut stmts = Vec::new();
         let parse = crate::parser::Statement::parse(sql);
         let mut c = TxScopeCounter::default();
+        let mut read_only = true;
         for s in parse {
             let s = s?;
             c.count(s.kind);
+            read_only &= s.kind == StmtKind::Read;
             stmts.push(Stmt::new(s.stmt, false));
         }
         let in_tx_scope = !self.is_autocommit() || c.begin_tx();
         let close = !in_tx_scope || c.end_tx();
         let res = self
-            .batch_inner(Batch::from_iter(stmts), close)
+            .batch_with(Batch::from_iter(stmts), close, read_only)
             .await
             .map_err(|e| crate::Error::Hrana(e.into()))?;
         unwrap_err(&res)?;
@@ -444,7 +501,6 @@ impl Conn for HranaStream<HttpSender> {
         for s in parse {
             let s = s?;
 
-            use crate::parser::StmtKind;
             if matches!(
                 s.kind,
                 StmtKind::TxnBegin | StmtKind::TxnBeginReadOnly | StmtKind::TxnEnd
@@ -486,9 +542,9 @@ impl Conn for HranaStream<HttpSender> {
         match self.outside_transaction(sql, params)? {
             // One request on a stream of its own, with no `describe` first:
             // the columns come with the rows.
-            Ok(stmt) => {
+            Ok((stmt, read_only)) => {
                 let result = self
-                    .execute_inner(stmt, true)
+                    .execute_with(stmt, true, read_only)
                     .await
                     .map_err(|e| crate::Error::Hrana(e.into()))?;
                 Ok(Rows::new(BufferedRows::new(result)))
@@ -502,8 +558,8 @@ impl Conn for HranaStream<HttpSender> {
 
     async fn query_stream(&self, sql: &str, params: Params) -> crate::Result<Rows> {
         match self.outside_transaction(sql, params)? {
-            Ok(stmt) => {
-                let rows = HranaRows::open_on_own_stream(self, stmt)
+            Ok((stmt, read_only)) => {
+                let rows = HranaRows::open_on_own_stream(self, stmt, read_only)
                     .await
                     .map_err(|e| crate::Error::Hrana(e.into()))?;
                 Ok(Rows::new(rows))
@@ -572,6 +628,35 @@ mod test {
             .outside_transaction(sql, Params::None)
             .unwrap()
             .is_ok()
+    }
+
+    /// Whether `sql` may be sent again when its request got no response.
+    fn read_only(stream: &HranaStream<FakeSender>, sql: &str) -> bool {
+        let (_, read_only) = stream
+            .outside_transaction(sql, Params::None)
+            .unwrap()
+            .unwrap();
+        read_only
+    }
+
+    #[test]
+    fn only_a_query_that_reads_may_be_sent_again() {
+        let stream = stream(&FakeSender::default());
+
+        assert!(read_only(&stream, "SELECT x FROM t"));
+        assert!(read_only(
+            &stream,
+            "WITH a AS (SELECT 1) SELECT * FROM a"
+        ));
+        for sql in [
+            "INSERT INTO t VALUES (1) RETURNING x",
+            "UPDATE t SET x = 1 RETURNING x",
+            "DELETE FROM t RETURNING x",
+            "CREATE TABLE u (x)",
+            "COMMIT",
+        ] {
+            assert!(!read_only(&stream, sql), "{sql}");
+        }
     }
 
     #[tokio::test]

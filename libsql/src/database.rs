@@ -544,15 +544,31 @@ cfg_remote! {
                 db_type: DbType::Remote {
                     url: url.into(),
                     auth_token: auth_token.into(),
-                    sender: crate::hrana::hyper::HttpSender::new(
+                    sender: crate::hrana::hyper::HttpSender::with_options(
                         crate::util::ConnectorService::new(svc),
                         version.as_deref(),
                         None,
                         None,
+                        &crate::hrana::hyper::HttpClientOptions::remote(),
                     ),
                 },
                 max_write_replication_index: Default::default(),
             })
+        }
+    }
+}
+
+cfg_remote! {
+    impl Database {
+        /// Counters of this database's remote connections, for health checks
+        /// and metrics. `None` for a database that is not opened with
+        /// [`Builder::new_remote`](crate::Builder::new_remote).
+        pub fn stats(&self) -> Option<crate::RemoteStats> {
+            match &self.db_type {
+                DbType::Remote { sender, .. } => Some(sender.stats()),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            }
         }
     }
 }

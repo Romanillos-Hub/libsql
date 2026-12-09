@@ -106,6 +106,29 @@ impl Error {
         self.is_stream_expired() || self.is_invalid_baton()
     }
 
+    /// The server answered `429 Too Many Requests`: it was too busy to open
+    /// the stream the statement needed, and nothing of the statement ran.
+    /// Only remote connections return it, after one retry unless
+    /// `Builder::retry(false)`.
+    pub fn is_server_busy(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::ServerBusy(_)) = self.hrana() {
+            return true;
+        }
+        false
+    }
+
+    /// The statement waited `Builder::acquire_timeout` for its turn among
+    /// the database's `Builder::max_concurrent_requests` and did not get
+    /// one. Nothing was sent. Only remote connections return it.
+    pub fn is_acquire_timeout(&self) -> bool {
+        #[cfg(feature = "hrana")]
+        if let Some(crate::hrana::HranaError::AcquireTimeout(..)) = self.hrana() {
+            return true;
+        }
+        false
+    }
+
     #[cfg(feature = "hrana")]
     fn hrana(&self) -> Option<&crate::hrana::HranaError> {
         match self {
